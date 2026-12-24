@@ -18,7 +18,8 @@ WORKSPACE_BYTES = 5384 * 1024
 def library():
     p = Path(__file__).resolve()
     installed = p.parents[1] / "libnanopaf.so"
-    default = installed if installed.is_file() else p.parents[2] / "build" / "libnanopaf.so"
+    built = p.parents[2] / "build" / "libnanopaf.so"
+    default = installed if installed.is_file() and not built.is_file() else built
     path = Path(os.environ.get("NANOPAF_LIBRARY", default))
     if not path.is_file():
         raise RuntimeError(f"{path} missing. Build with CMake or set NANOPAF_LIBRARY")
@@ -40,16 +41,19 @@ def library():
         "open": [ct.POINTER(ptr), ptr],
         "close": [ptr],
         "free": [ptr],
-        "launch": [ptr] * 7,
+        "launch": [ptr] * 7 + [u32, ptr],
         "submit": [ptr, u32, u64, u64, u32, u32, u32, ptr, ptr, ptr, ptr],
         "finish": [ptr, u32, u64, u64, u32, ptr, ptr, ptr],
     }.items():
         fn = getattr(lib, f"paf_{name}")
         fn.argtypes, fn.restype, fn.errcheck = args, ct.c_int, check
     try:
-        lib.paf_layout(2, INPUT_BYTES, OUTPUT_BYTES, WORKSPACE_BYTES)
+        lib.paf_layout(3, INPUT_BYTES, OUTPUT_BYTES, WORKSPACE_BYTES)
     except RuntimeError as exc:
-        raise RuntimeError("incompatible native library, rebuild libnanopaf.so for ABI v2") from exc
+        raise RuntimeError("incompatible native library, rebuild libnanopaf.so for ABI v3") from exc
+    lib.paf_snapshot.argtypes = [ptr, u32, ct.POINTER(u64)]
+    lib.paf_snapshot.restype = ct.c_int
+    lib.paf_snapshot.errcheck = check
     return lib
 
 

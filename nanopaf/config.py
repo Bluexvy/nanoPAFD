@@ -91,6 +91,11 @@ class Runtime:
     seed: int
     microbatch: int
     attention: str
+    merge: bool = False
+    continuous: bool = False
+    prefill_moe: str = "torch"
+    nvtx: bool = False
+    min_decode_rows: int = 1
 
     @property
     def attention_roles(self):
@@ -107,14 +112,23 @@ class Runtime:
             raise ValueError("expected distinct devices in P, A0, [A1], F order")
         if self.backend not in ("cpu", "nvlink") or self.attention not in ("torch", "flash"):
             raise ValueError("unsupported runtime")
-        if self.pages < 1 or not 1 <= self.microbatch <= MAX_ROWS:
+        if (type(self.pages) is not int or self.pages < 1 or type(self.microbatch) is not int
+                or not 1 <= self.microbatch <= MAX_ROWS):
             raise ValueError("pages must be positive and microbatch must be in [1,128]")
+        if self.prefill_moe not in ("torch", "triton"):
+            raise ValueError("prefill_moe must be torch or triton")
+        if self.nvtx and self.backend != "nvlink":
+            raise ValueError("NVTX ranges require the nvlink backend")
+        if type(self.min_decode_rows) is not int or not 1 <= self.min_decode_rows <= 2 * self.microbatch:
+            raise ValueError("min_decode_rows must be in [1, 2 * microbatch]")
+        if self.min_decode_rows != 1 and not self.continuous:
+            raise ValueError("min_decode_rows requires continuous scheduling")
         if self.backend == "nvlink":
             self.model.check_native()
             if not self.path:
                 raise ValueError("nvlink needs a checkpoint")
-        elif self.attention != "torch":
-            raise ValueError("CPU requires torch attention")
+        elif self.attention != "torch" or self.prefill_moe != "torch":
+            raise ValueError("CPU requires torch attention and torch prefill_moe")
 
 
 @dataclass(frozen=True)

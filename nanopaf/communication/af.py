@@ -1,4 +1,5 @@
 """Each A owns a stream and two slots. All clients share a single persistent F grid."""
+import ctypes as ct
 from dataclasses import dataclass
 
 import torch
@@ -6,7 +7,8 @@ import torch
 from ..config import MAX_ROWS
 from .native import WORKSPACE_BYTES, library
 
-PROBE, MOE, STOP = 1, 2, 3
+PROBE, MOE, STOP, STATS = 1, 2, 3, 4
+COUNTERS = ("moe_calls", "merged_pairs", "total_rows", "batches")
 
 
 @dataclass(frozen=True)
@@ -48,7 +50,7 @@ class AClient:
         return t
 
     def control(self, op):
-        if op not in (PROBE, STOP) or any(self.pending):
+        if op not in (PROBE, STOP, STATS) or any(self.pending):
             raise RuntimeError("control requires drained slots")
         t = self._send(op)
         self.lib.paf_finish(self.outputs.ptr, t.slot, t.generation, t.call,
@@ -56,6 +58,10 @@ class AClient:
         torch.cuda.current_stream(self.device).synchronize()
         self.pending[t.slot] = None
         self.closed = op == STOP
+        if op == STATS:
+            counts = (ct.c_uint64 * len(COUNTERS))()
+            self.lib.paf_snapshot(self.outputs.ptr, t.slot, counts)
+            return tuple(counts)
 
     def _check(self, v, shape, dtype):
         if (v.shape != shape or v.dtype != dtype or v.device != self.device
@@ -84,10 +90,12 @@ class AClient:
 
 
 class FService:
-    def __init__(self, model, inputs, outputs):
+    def __init__(self, model, inputs, outputs, *, merge=False):
         if len(inputs) not in (1, 2) or len(inputs) != len(outputs):
             raise ValueError("expected one input/output region pair for each A")
         self.model, self.inputs, self.outputs = model, inputs, outputs
+        self.merge = merge
+        self.stats = torch.zeros(len(COUNTERS), device=model.device, dtype=torch.int64)
         layers = [model.expert_weights(i) for i in range(model.config.num_hidden_layers)]
         if len(layers) != 24 or any(
             w.dtype != torch.bfloat16 or not w.is_contiguous() or w.device != model.device
@@ -103,7 +111,8 @@ class FService:
         self.stream.wait_stream(torch.cuda.current_stream())
         second = (self.inputs[1].ptr, self.outputs[1].ptr) if len(self.inputs) == 2 else (None, None)
         library().paf_launch(self.table.data_ptr(), self.inputs[0].ptr, self.outputs[0].ptr, *second,
-                             self.workspace.data_ptr(), self.stream.cuda_stream)
+                             self.workspace.data_ptr(), self.stream.cuda_stream,
+                             int(self.merge), self.stats.data_ptr())
 
     def join(self):
         self.stream.synchronize()

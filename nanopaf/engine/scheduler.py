@@ -1,4 +1,4 @@
-"""Bounded waves keep every sequence's KV pages reserved until its last read."""
+"""Reserve whole-sequence KV capacity, optionally recycling pages after each step."""
 from collections import deque
 from dataclasses import dataclass
 
@@ -10,35 +10,65 @@ def pages_for(prompt, max_tokens):
     return (prompt + max_tokens - 1 + PAGE_SIZE - 1) // PAGE_SIZE
 
 
+class Admission:
+    """Engine-side capacity accounting. A owns the actual page numbers."""
+
+    def __init__(self, prompts, runtime, sampling, offset=0):
+        if not prompts:
+            raise ValueError("empty batch")
+        self.pending = deque()
+        self.continuous = runtime.continuous
+        self.pages = runtime.pages
+        self.row_limit = 2 * runtime.microbatch
+        peers = runtime.attention_roles
+        start = offset % len(peers)
+        self.live = {a: {} for a in peers[start:] + peers[:start]}
+        self.used = dict.fromkeys(self.live, 0)
+        for i, tokens in enumerate(prompts):
+            if (not tokens or any(type(x) is not int or not 0 <= x < runtime.model.vocab_size
+                                  for x in tokens)):
+                raise ValueError(f"invalid prompt {i}")
+            if len(tokens) + sampling.max_tokens - 1 > runtime.model.max_position_embeddings:
+                raise ValueError(f"prompt {i} exceeds context window")
+            need = pages_for(len(tokens), sampling.max_tokens)
+            if need > self.pages:
+                raise ValueError(f"prompt {i} needs {need} pages but only {self.pages} available")
+            self.pending.append((offset + i, need))
+
+    def __bool__(self):
+        return bool(self.pending) or any(self.live.values())
+
+    def reserve(self):
+        # Keep FIFO order, including when a long request must wait for pages.
+        peers = [a for a in self.live if self.continuous or not self.live[a]]
+        added = {a: [] for a in peers}
+        while self.pending:
+            key, need = self.pending[0]
+            candidates = [a for a in peers if self.used[a] + need <= self.pages
+                          and len(self.live[a]) < self.row_limit]
+            if not candidates:
+                break
+            a = min(candidates, key=lambda name: (self.used[name], len(self.live[name])))
+            self.pending.popleft()
+            self.live[a][key] = need
+            self.used[a] += need
+            added[a].append(key)
+        return {a: keys for a, keys in added.items() if keys}
+
+    def release(self, peer, keys):
+        for key in keys:
+            self.used[peer] -= self.live[peer].pop(key)
+
+
 def schedule(prompts, runtime, sampling):
-    if not prompts:
-        raise ValueError("empty batch")
-    # Plan up to one local batch per A at a time. Balance reserved pages and
-    # request counts. The next planned batch may run on *any* idle A.
+    """Preview batches assuming workers finish each wave together."""
+    plan = Admission(prompts, runtime, sampling)
     batches = []
-    peers = range(len(runtime.attention_roles))
-    waves = [[] for _ in peers]
-    used = [0 for _ in peers]
-    row_limit = 2 * runtime.microbatch
-    for index, tokens in enumerate(prompts):
-        if not tokens or any(type(x) is not int or not 0 <= x < runtime.model.vocab_size for x in tokens):
-            raise ValueError(f"invalid prompt {index}")
-        if len(tokens) + sampling.max_tokens - 1 > runtime.model.max_position_embeddings:
-            raise ValueError(f"prompt {index} exceeds context window")
-        need = pages_for(len(tokens), sampling.max_tokens)
-        if need > runtime.pages:
-            raise ValueError(f"prompt {index} needs {need} pages but only {runtime.pages} available")
-        available = [a for a in peers if used[a] + need <= runtime.pages
-                     and len(waves[a]) < row_limit]
-        if not available:
-            batches.extend(waves)
-            waves = [[] for _ in peers]
-            used = [0 for _ in peers]
-            available = peers
-        target = min(available, key=lambda a: (used[a], len(waves[a])))
-        waves[target].append(index)
-        used[target] += need
-    return batches + [w for w in waves if w]
+    while plan:
+        for a, keys in plan.reserve().items():
+            batches.append(keys)
+            plan.release(a, keys)
+    return batches
 
 
 class BlockManager:

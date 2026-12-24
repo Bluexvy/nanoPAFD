@@ -46,6 +46,12 @@ def _mlp(x: Tensor, gate_up: Tensor, down: Tensor) -> Tensor:
     return F.linear(F.silu(gate) * up, down)
 
 
+def _add_shared(x: Tensor, w: ExpertWeights, routed: Tensor) -> Tensor:
+    shared = _mlp(x, w.shared_gate_up, w.shared_down)
+    gate = F.linear(x.float(), w.shared_gate.float()).sigmoid()
+    return (routed + shared.float() * gate).to(x.dtype)
+
+
 class QwenMoE:
     """Fill weights once with load_weights or init_random before inference."""
 
@@ -178,9 +184,15 @@ class QwenMoE:
                 y = _mlp(rows, w.routed_gate_up[expert], w.routed_down[expert])
                 down.index_copy_(0, route, y)
         routed = (down.view(x.size(0), k, -1).float() * probs.float().unsqueeze(-1)).sum(1)
-        shared = _mlp(x, w.shared_gate_up, w.shared_down)
-        gate = F.linear(x.float(), w.shared_gate.float()).sigmoid()
-        return (routed + shared.float() * gate).to(x.dtype)
+        return _add_shared(x, w, routed)
+
+    def grouped_experts(self, layer_idx: int, x: Tensor, ids: Tensor, probs: Tensor) -> Tensor:
+        """Triton prefill path. Keep grouped routing and projections on the GPU."""
+        from ..layers.grouped_moe import grouped_routed
+
+        w = self.expert_weights(layer_idx)
+        routed = grouped_routed(x, ids, probs, w.routed_gate_up, w.routed_down)
+        return _add_shared(x, w, routed)
 
     def logits(self, h: Tensor) -> Tensor:
         z = _norm(h, self.final_norm, self.config.rms_norm_eps)

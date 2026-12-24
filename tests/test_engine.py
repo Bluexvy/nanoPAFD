@@ -56,10 +56,10 @@ def test_native_layout_if_built():
         pytest.skip("Linux shared library")
     lib = library()
     with pytest.raises(RuntimeError, match="paf_layout"):
-        lib.paf_layout(1, 1055104, 1048704, 5384 * 1024)
+        lib.paf_layout(2, 1055104, 1048704, 5384 * 1024)
     # A malformed second client must fail before launching any CUDA work.
     with pytest.raises(RuntimeError, match="paf_launch"):
-        lib.paf_launch(1, 2, 3, 4, None, 5, None)
+        lib.paf_launch(1, 2, 3, 4, None, 5, None, 0, None)
 
 
 def _local_attention(layer, q, k, v):
@@ -79,15 +79,17 @@ def _full_decode(model, prompt, steps):
     return tokens[len(prompt):]
 
 
-@pytest.mark.parametrize("devices", [(0, 1, 2), (0, 1, 2, 3)])
-def test_split_against_recomputation(tmp_path, devices):
+@pytest.mark.parametrize("devices,optimized", [
+    ((0, 1, 2), False), ((0, 1, 2, 3), False), ((0, 1, 2, 3), True),
+])
+def test_split_against_recomputation(tmp_path, devices, optimized):
     from safetensors.torch import save_file
 
     model = QwenMoE(ModelConfig.tiny(), "P", "cpu", torch.float32)
     model.init_random(9527)
     # Includes page crossing, 2 in-flight slots, non-full microbatches,
     # page reuse across waves and a second generate on the same workers.
-    prompts = [[i % 128 for i in range(n)] for n in (256, 3, 8, 129, 90, 1, 2, 5, 7, 11, 16)]
+    prompts = [[i % 128 for i in range(n)] for n in (256, 3, 8, 129, 90, 1, 2, 5, 7, 11, 16, 255)]
     expected = [_full_decode(model, prompt, 4) for prompt in prompts]
     eos = expected[0][0]
     assert any(tokens[0] != eos for tokens in expected)
@@ -96,16 +98,23 @@ def test_split_against_recomputation(tmp_path, devices):
     save_file({key: value.clone() for key, value in model.named_weights()},
               tmp_path / "model.safetensors")
 
-    with LLMEngine(tmp_path, backend="cpu", devices=devices, pages=5, microbatch=2, timeout=45) as llm:
+    with LLMEngine(tmp_path, backend="cpu", devices=devices, pages=5, microbatch=2, timeout=45,
+                   merge=optimized, continuous=optimized) as llm:
         assert len({p.pid for p in llm._workers}) == len(devices)
         with pytest.raises(ValueError):
             llm.generate([[]])
         outputs = llm.generate(prompts, SamplingParams(max_tokens=4, ignore_eos=True))
         assert outputs == expected
+        assert llm.last_stats["total_rows"] == len(prompts) * 3 * model.config.num_hidden_layers
+        assert llm.last_stats["moe_calls"] == llm.last_stats["batches"] + llm.last_stats["merged_pairs"]
+        if not optimized:
+            assert llm.last_stats["merged_pairs"] == 0
         assert set(llm.last_assignment.values()) == set(llm.runtime.attention_roles)
         truncated = [t[:t.index(eos) + 1] if eos in t else t for t in expected]
         assert llm.generate(prompts, SamplingParams(max_tokens=4)) == truncated
+        assert llm.last_stats["total_rows"] == sum(len(t) - 1 for t in truncated) * 2
         assert llm.generate(prompts, SamplingParams(max_tokens=1)) == [[t[0]] for t in expected]
+        assert not any(llm.last_stats.values())
     assert all(p.exitcode == 0 for p in llm._workers)
     llm.close()
     with pytest.raises(RuntimeError, match="closed"):

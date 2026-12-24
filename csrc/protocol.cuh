@@ -1,11 +1,11 @@
 #pragma once
-// nanoPAF v2. Shared C++ / CUDA wire layout. Little-endian, no pointers on the wire.
-#include <cuda_runtime.h>
-#include <cuda/atomic>
+// nanoPAF v3. Shared C++ / CUDA wire layout. Little-endian, no pointers on the wire.
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #if defined(__CUDACC__)
+# include <cuda_runtime.h>
+# include <cuda/atomic>
 # define PAF_HD __host__ __device__
 #else
 # define PAF_HD
@@ -14,12 +14,12 @@
 namespace paf {
 using U32 = std::uint32_t;
 using U64 = std::uint64_t;
-constexpr U32 version = 2, cap = 128, hidden = 2048, topk = 4, experts = 60;
+constexpr U32 version = 3, cap = 128, hidden = 2048, topk = 4, experts = 60;
 constexpr U32 num_layers = 24, max_peers = 2, slots = 2, max_blocks = 96;
-enum class Op : U32 { probe = 1, moe = 2, stop = 3 };
+enum class Op : U32 { probe = 1, moe = 2, stop = 3, stats = 4 };
 
 struct alignas(128) Header {
-    // Same first 32 bytes as the earlier check_workspace.py mock.
+    // All offsets are relative to this slot in the issuing A's input pool.
     U64 generation, layer, rows, call_id;
     U32 abi;
     Op op;
@@ -53,7 +53,7 @@ PAF_HD constexpr bool valid(const Header& h, U32 s, U64 expected) {
     if (h.op == Op::moe)
         return h.layer < num_layers && h.rows > 0 && h.rows <= cap &&
                h.packet_bytes == input_bytes(static_cast<U32>(h.rows));
-    return (h.op == Op::probe || h.op == Op::stop) &&
+    return (h.op == Op::probe || h.op == Op::stop || h.op == Op::stats) &&
            h.rows == 0 && h.layer == 0 && h.packet_bytes == x_off;
 }
 
@@ -69,14 +69,18 @@ struct ServiceArgs {
     const LayerView* layers;   // device table of 24 entries
     Peer peers[max_peers];
     unsigned char* workspace;
+    U32 merge;
+    U64* stats;  // optional device counters: calls, merged pairs, rows, batches
 };
+static_assert(std::is_trivially_copyable_v<ServiceArgs>);
 
-__device__ inline U64* ready(unsigned char* input, U32 s) {
+PAF_HD inline U64* ready(unsigned char* input, U32 s) {
     return reinterpret_cast<U64*>(input + ready_off) + s;
 }
-__device__ inline U64* done(unsigned char* output, U32 s) {
+PAF_HD inline U64* done(unsigned char* output, U32 s) {
     return reinterpret_cast<U64*>(output + done_off) + s;
 }
+#if defined(__CUDACC__)
 using Signal = cuda::atomic_ref<U64, cuda::thread_scope_system>;
 __device__ inline U64 acquire(U64* ptr) {
     return Signal(*ptr).load(cuda::memory_order_acquire);
@@ -85,6 +89,6 @@ __device__ inline void release(U64* ptr, U64 value) {
     Signal(*ptr).store(value, cuda::memory_order_release);
 }
 cudaError_t launch_service(ServiceArgs args, cudaStream_t stream);
-static_assert(std::is_trivially_copyable_v<ServiceArgs>);
+#endif
 }  // namespace paf
 #undef PAF_HD

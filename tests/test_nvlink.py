@@ -9,7 +9,7 @@ import torch
 import torch.multiprocessing as mp
 
 from nanopaf import ModelConfig
-from nanopaf.communication.af import AClient, FService, PROBE, STOP
+from nanopaf.communication.af import AClient, FService, PROBE, STATS, STOP
 from nanopaf.communication.native import INPUT_BYTES, OUTPUT_BYTES, IPCBuffer
 from nanopaf.communication.topology import check_nvlink
 from nanopaf.models import QwenMoE
@@ -62,7 +62,7 @@ def _worker(rank, barrier, channels, stopped):
         for buf, (_, in_q, _) in zip(inputs, channels):
             in_q.put(buf.handle)
         outputs = [IPCBuffer(OUTPUT_BYTES, out_q.get()) for _, _, out_q in channels]
-        service = FService(_one_layer(device), inputs, outputs)
+        service = FService(_one_layer(device), inputs, outputs, merge=True)
     else:
         peer = rank - 1
         kv_q, in_q, out_q = channels[peer]
@@ -102,10 +102,14 @@ def _worker(rank, barrier, channels, stopped):
         client.control(PROBE)
         if peer:
             client.control(PROBE)  # offset the two clients' slot/generation counters
-        _check_pair(client, ref, device, (17, 48) if peer else (48, 1), 23 - peer)
+        _check_pair(client, ref, device, (17, 48) if peer else (48, 1), 23)
         if peer:
             assert stopped.wait(timeout=120), "A0 did not receive its STOP acknowledgement"
         _check_pair(client, ref, device, (1, 128) if peer else (128, 17), peer)
+        if rank == f_rank - 1:
+            calls, pairs, rows, batches = client.control(STATS)
+            assert calls == 4 * len(channels) and rows == 194 * len(channels)
+            assert calls == pairs + batches
         client.control(STOP)
         if not peer:
             stopped.set()

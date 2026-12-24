@@ -43,9 +43,9 @@ def _run(role, bus, runtime, shared):
     if native:
         device = torch.device("cuda", runtime.devices[runtime.roles.index(role)])
         torch.cuda.set_device(device)
-    # Avoid identical sampling streams in the two decoders. Weight init is
-    # separately seeded and must agree on every copy of a parameter.
-    torch.manual_seed(runtime.seed + (peers.index(role) if role in peers else 0))
+    # The first token on P and the first decode on A0 must not draw from
+    # identical streams. Weight init remains separately seeded across roles.
+    torch.manual_seed((runtime.seed + runtime.roles.index(role)) % (1 << 64))
     model = QwenMoE(runtime.model, role[0], device, torch.bfloat16 if native else torch.float32)
     if runtime.path:
         model.load_weights(runtime.path)
@@ -79,13 +79,13 @@ def _run(role, bus, runtime, shared):
                   if native else ReferenceClient(shared[role]))
     elif native:
         service = FService(model, [regions[a, "in"] for a in peers],
-                           [regions[a, "out"] for a in peers])
+                           [regions[a, "out"] for a in peers], merge=runtime.merge)
     bus.engine.put(("MAPPED", role))
     if inbox.get() != ("START",):
         raise RuntimeError("expected START")
 
     if role == "F":
-        run_ffn(bus, model, shared, service)
+        run_ffn(bus, model, shared, service, merge=runtime.merge)
     elif role in peers:
         client.control(PROBE)
         bus.engine.put(("READY", role))

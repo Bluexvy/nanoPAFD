@@ -63,6 +63,13 @@ class PagedAttention:
             self.flash_prefill = flash_attn_varlen_func
             self.flash_decode = flash_attn_with_kvcache
 
+    def advance(self):
+        """Reuse a fixed decode batch. Recompute slots even at page boundaries."""
+        if self.prefill:
+            raise RuntimeError("only decode batches can advance")
+        self.lengths.add_(1)
+        self.slots = None
+
     def _bind_slots(self, tokens):
         if self.prefill:
             if tokens > self.table.size(1) * self.page_size or (

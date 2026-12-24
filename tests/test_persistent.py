@@ -49,6 +49,7 @@ def _run(num_clients):
     packets = [torch.zeros(INPUT_BYTES, device="cuda", dtype=torch.uint8) for _ in clients]
     outputs = [torch.zeros(OUTPUT_BYTES, device="cuda", dtype=torch.uint8) for _ in clients]
     workspace = torch.zeros(WORKSPACE_BYTES, device="cuda", dtype=torch.uint8)
+    counters = torch.zeros(4, device="cuda", dtype=torch.int64)
     service = torch.cuda.Stream()
     streams = [torch.cuda.Stream() for _ in clients]
     cases = {}
@@ -73,7 +74,7 @@ def _run(num_clients):
         lib.paf_finish(outputs[a].data_ptr(), slot, generation, echo, 0, None, None, stream)
 
     # PROBE advances slot 0 on both clients and slot 1 on A1 only.
-    first_generation = ((2, 1), (2, 2))
+    first_generation = ((3, 1), (3, 2))
 
     def submit_pair(a, batch):
         for slot in (0, 1):
@@ -91,12 +92,25 @@ def _run(num_clients):
             lib.paf_finish(outputs[a].data_ptr(), slot, generation, 0,
                            dst.size(0), residual.data_ptr(), dst.data_ptr(), streams[a].cuda_stream)
 
+    # Force a 48 + 48 merge by publishing before launching the grid. Later
+    # pairs may race naturally. Both destinations must receive their own rows.
+    merged = []
+    for a in clients:
+        x, ids, probs, residual, _, expected = cases[a, (1 + 2 * a) % 4]
+        dst = torch.empty_like(x)
+        merged.append((dst, expected))
+        lib.paf_submit(packets[a].data_ptr(), 0, 1, a + 1, 2, 7, 48, x.data_ptr(),
+                       ids.data_ptr(), probs.data_ptr(), streams[a].cuda_stream)
+    torch.cuda.synchronize()
     lib.paf_launch(table.data_ptr(), packets[0].data_ptr(), outputs[0].data_ptr(),
                    packets[1].data_ptr() if num_clients == 2 else None,
                    outputs[1].data_ptr() if num_clients == 2 else None,
-                   workspace.data_ptr(), service.cuda_stream)
+                   workspace.data_ptr(), service.cuda_stream, int(num_clients == 2), counters.data_ptr())
     for a in clients:
-        control(a, 1, 1)
+        residual = cases[a, (1 + 2 * a) % 4][3]
+        lib.paf_finish(outputs[a].data_ptr(), 0, 1, 0, 48, residual.data_ptr(),
+                       merged[a][0].data_ptr(), streams[a].cuda_stream)
+        control(a, 1, 2)
         if a:
             control(a, 1, 1, slot=1)
     # Queue all four calls before consuming either client's results.
@@ -107,11 +121,16 @@ def _run(num_clients):
     for a in clients:
         submit_pair(a, 1)
         finish_pair(a, 1)
-        control(a, 3, 4)
+        control(a, 3, 5)
         streams[a].synchronize()
         if a + 1 < num_clients:
             assert not service.query(), "A0 STOP terminated the service while A1 was active"
     torch.cuda.synchronize()
+    calls, pairs, rows, batches = counters.tolist()
+    assert calls == 5 * num_clients and rows == (48 + 1 + 48 + 128 + 17) * num_clients
+    assert pairs >= num_clients - 1 and calls == batches + pairs
+    for actual, ref in merged:
+        torch.testing.assert_close(actual.float(), ref.float(), rtol=0.03, atol=0.02)
     for *_, dst, expected in cases.values():
         actual, ref = dst.float(), expected.float()
         torch.testing.assert_close(actual, ref, rtol=0.03, atol=0.02)

@@ -23,8 +23,11 @@ def test_two_tokens_against_full_recompute():
     devices = (0, 1, 2) if os.getenv("NANOPAF_NVLINK_TEST") == "3" else (0, 1, 2, 3)
     # A0 decodes inside page zero. A1 appends the first token on a fresh page.
     prompts = [list(range(100, 228)), list(range(500, 756))]
-    with LLMEngine(path, devices=devices, pages=3) as engine:
+    opt = os.getenv("NANOPAF_OPTIMIZED") == "1"
+    with LLMEngine(path, devices=devices, pages=3, merge=opt, continuous=opt,
+                   prefill_moe="triton" if opt else "torch") as engine:
         results = engine.generate(prompts, SamplingParams(max_tokens=2, ignore_eos=True))
+        assert engine.last_stats["total_rows"] == 48
     assert len(results) == len(prompts)
 
     # Reuse GPU0 only after all workers and IPC handles have exited.

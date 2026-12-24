@@ -26,10 +26,6 @@ struct Scratch {
     Tile tile;
 };
 
-__device__ inline U32 source_row(const Metadata& m, const Group& g, U32 i) {
-    return g.expert == experts ? g.base + i : m.route[g.base + i] / topk;
-}
-
 __device__ inline float sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -39,14 +35,15 @@ __device__ inline float round_bf(float x) {
 }
 
 // One warp per input row. This gate belongs to the shared expert alone.
-__device__ inline void shared_gate(Metadata& m, const Bf* x, const LayerView& w) {
+__device__ inline void shared_gate(Metadata& m, const LayerView& w) {
     const Bf* gate = static_cast<const Bf*>(w.shared_gate);
     const U32 lane = threadIdx.x & 31;
     for (U32 row = (blockIdx.x * threads + threadIdx.x) / 32;
          row < m.req.rows; row += gridDim.x * (threads / 32)) {
+        const Bf* x = m.req.row<Bf>(row).x;
         float dot = 0;
         for (U32 k = lane; k < hidden; k += 32)
-            dot = fmaf(__bfloat162float(x[row * hidden + k]), __bfloat162float(gate[k]), dot);
+            dot = fmaf(__bfloat162float(x[k]), __bfloat162float(gate[k]), dot);
         for (int i = 16; i; i /= 2)
             dot += __shfl_down_sync(0xffffffffu, dot, i);
         if (lane == 0) m.gate[row] = sigmoid(dot);
@@ -59,7 +56,7 @@ namespace wmma = nvcuda::wmma;
 // are contiguous [N,K] in memory, interpreted as column-major [K,N] by MMA.
 // Stage only A in shared memory, gathering X directly for the first phase.
 template<bool down>
-__device__ inline void project(Scratch& s, Workspace& ws, const LayerView& w, const Bf* x) {
+__device__ inline void project(Scratch& s, Workspace& ws, const LayerView& w) {
     const Tile tile = s.tile;
     const Group& g = ws.meta.group[tile.group];
     const bool shared = g.expert == experts;
@@ -86,7 +83,7 @@ __device__ inline void project(Scratch& s, Workspace& ws, const LayerView& w, co
     const U32 k0 = threadIdx.x * 8 % bk;
     const Bf* src = nullptr;
     if (row < g.rows)
-        src = down ? z + (g.base + row) * d : x + source_row(ws.meta, g, row) * hidden;
+        src = down ? z + (g.base + row) * d : ws.meta.req.row<Bf>(source_row(ws.meta, g, row)).x;
 
     #pragma unroll 1
     for (U32 base = 0; base < kdim; base += bk) {
@@ -127,16 +124,16 @@ __device__ inline void project(Scratch& s, Workspace& ws, const LayerView& w, co
     }
 }
 
-__device__ inline void run_tiles(Scratch& s, Workspace& ws, const LayerView& w, const Bf* x) {
+__device__ inline void run_tiles(Scratch& s, Workspace& ws, const LayerView& w) {
     while (true) {
         if (threadIdx.x == 0) s.tile = claim(ws.meta);
         __syncthreads();
         const Tile tile = s.tile;
         if (tile.phase == Phase::idle) return;
         if (tile.phase == Phase::gate_up)
-            project<false>(s, ws, w, x);
+            project<false>(s, ws, w);
         else
-            project<true>(s, ws, w, x);
+            project<true>(s, ws, w);
         __syncthreads();
         if (threadIdx.x == 0 && tile.phase == Phase::gate_up)
             publish(ws.meta, tile.group);
@@ -145,18 +142,19 @@ __device__ inline void run_tiles(Scratch& s, Workspace& ws, const LayerView& w, 
 
 // D_r is already scattered by q = token * topk + rank. A single remote
 // store per output component, with residual addition left to the A worker.
-__device__ inline void combine(const Workspace& ws, const Bf* p, Bf* remote) {
+__device__ inline void combine(const Workspace& ws) {
     for (U32 i = blockIdx.x * threads + threadIdx.x; i < ws.meta.req.rows * hidden;
          i += gridDim.x * threads) {
         const U32 t = i / hidden, col = i % hidden;
+        const Row<Bf> row = ws.meta.req.row<Bf>(t);
         float y = 0;
         #pragma unroll
         for (U32 j = 0; j < topk; ++j) {
             const U32 q = t * topk + j;
-            y = fmaf(__bfloat162float(ws.dr[q * hidden + col]), __bfloat162float(p[q]), y);
+            y = fmaf(__bfloat162float(ws.dr[q * hidden + col]), __bfloat162float(row.probs[j]), y);
         }
         y = fmaf(__bfloat162float(ws.ds[i]), ws.meta.gate[t], y);
-        remote[i] = __float2bfloat16_rn(y);
+        row.y[col] = __float2bfloat16_rn(y);
     }
 }
 
