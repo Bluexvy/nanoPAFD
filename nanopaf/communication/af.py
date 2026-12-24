@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from ..config import MAX_ROWS
-from .native import WORKSPACE_BYTES, library
+from .native import WORKSPACE_BYTES, library, require_graph_support
 
 PROBE, MOE, STOP, STATS = 1, 2, 3, 4
 COUNTERS = ("moe_calls", "merged_pairs", "total_rows", "batches")
@@ -44,10 +44,13 @@ class AClient:
         self.generation[s] += 1
         t = Ticket(s, self.generation[s], self.call, rows)
         ptrs = [v.data_ptr() for v in tensors] or [None] * 3
-        self.lib.paf_submit(self.inputs.ptr, s, t.generation, t.call, op, layer, rows,
-                            *ptrs, self.stream)
+        self._issue(t, op, layer, ptrs)
         self.pending[s] = t
         return t
+
+    def _issue(self, t, op, layer, ptrs):
+        self.lib.paf_submit(self.inputs.ptr, t.slot, t.generation, t.call, op, layer,
+                            t.rows, *ptrs, self.stream)
 
     def control(self, op):
         if op not in (PROBE, STOP, STATS) or any(self.pending):
@@ -83,10 +86,47 @@ class AClient:
             raise RuntimeError("stale or already consumed ticket")
         self._check(residual, (t.rows, 2048), torch.bfloat16)
         dst = torch.empty_like(residual)
-        self.lib.paf_finish(self.outputs.ptr, t.slot, t.generation, 0, t.rows,
-                            residual.data_ptr(), dst.data_ptr(), self.stream)
+        self._finish(t, residual, dst)
         self.pending[t.slot] = None
         return dst
+
+    def _finish(self, t, residual, dst):
+        self.lib.paf_finish(self.outputs.ptr, t.slot, t.generation, 0, t.rows,
+                            residual.data_ptr(), dst.data_ptr(), self.stream)
+
+
+class GraphClient(AClient):
+    """Record relative calls without changing the live client's F tickets."""
+
+    def __init__(self, owner):
+        require_graph_support()
+        owner._check_stream()
+        super().__init__(owner.inputs, owner.outputs)
+        self.owner = owner
+        self.base = torch.empty((), dtype=torch.int64, device=owner.device)
+
+    def control(self, op):
+        raise RuntimeError("control packets cannot be captured")
+
+    def _issue(self, t, op, layer, ptrs):
+        self.lib.paf_graph_submit(self.inputs.ptr, self.base.data_ptr(), t.call,
+                                  layer, t.rows, *ptrs, self.stream)
+
+    def _finish(self, t, residual, dst):
+        self.lib.paf_graph_finish(self.outputs.ptr, self.base.data_ptr(), t.call,
+                                  t.rows, residual.data_ptr(), dst.data_ptr(), self.stream)
+
+    def replay(self, graph):
+        owner = self.owner
+        owner._check_stream()
+        if any(owner.pending) or any(self.pending) or not self.call:
+            raise RuntimeError("graph replay requires completed slot pairs")
+        # All eager and captured packets alternate slots, including STATS.
+        # The device derives (slot,generation) from this base and each ordinal.
+        self.base.fill_(owner.call)
+        graph.replay()
+        owner.call += self.call
+        owner.generation[:] = [(owner.call + 1) // 2, owner.call // 2]
 
 
 class FService:

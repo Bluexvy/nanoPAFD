@@ -92,10 +92,20 @@ class Runtime:
     microbatch: int
     attention: str
     merge: bool = False
-    continuous: bool = False
+    continuous: bool = True
     prefill_moe: str = "torch"
     nvtx: bool = False
     min_decode_rows: int = 1
+    chunk_size: int = 512  # 0 applies just the per-turn token budget
+    prefix_cache: bool = True
+    max_num_batched_tokens: int = 2048
+    max_num_seqs: int = 256
+    dynamic_kv: bool = True
+    cuda_graph: bool = False
+
+    @property
+    def decode_limit(self):
+        return min(self.max_num_batched_tokens, self.max_num_seqs, 2 * self.microbatch)
 
     @property
     def attention_roles(self):
@@ -117,10 +127,22 @@ class Runtime:
             raise ValueError("pages must be positive and microbatch must be in [1,128]")
         if self.prefill_moe not in ("torch", "triton"):
             raise ValueError("prefill_moe must be torch or triton")
+        if type(self.chunk_size) is not int or self.chunk_size < 0:
+            raise ValueError("chunk_size must be a nonnegative integer")
+        if type(self.prefix_cache) is not bool or type(self.continuous) is not bool:
+            raise ValueError("prefix_cache and continuous must be booleans")
+        for name in ("max_num_batched_tokens", "max_num_seqs"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if type(self.dynamic_kv) is not bool or type(self.cuda_graph) is not bool:
+            raise ValueError("dynamic_kv and cuda_graph must be booleans")
+        if self.cuda_graph and (self.backend != "nvlink" or self.attention != "flash"):
+            raise ValueError("cuda_graph requires nvlink and flash attention")
         if self.nvtx and self.backend != "nvlink":
             raise ValueError("NVTX ranges require the nvlink backend")
-        if type(self.min_decode_rows) is not int or not 1 <= self.min_decode_rows <= 2 * self.microbatch:
-            raise ValueError("min_decode_rows must be in [1, 2 * microbatch]")
+        if type(self.min_decode_rows) is not int or not 1 <= self.min_decode_rows <= self.decode_limit:
+            raise ValueError(f"min_decode_rows must be in [1, {self.decode_limit}]")
         if self.min_decode_rows != 1 and not self.continuous:
             raise ValueError("min_decode_rows requires continuous scheduling")
         if self.backend == "nvlink":

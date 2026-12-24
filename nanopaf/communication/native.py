@@ -54,7 +54,22 @@ def library():
     lib.paf_snapshot.argtypes = [ptr, u32, ct.POINTER(u64)]
     lib.paf_snapshot.restype = ct.c_int
     lib.paf_snapshot.errcheck = check
+    # Graph-specific entry points extend ABI v3. Older libraries still serve
+    # eager mode, but cannot safely replay fixed slot generations.
+    for name, args in {
+        "graph_submit": [ptr, ptr, u32, u32, u32, ptr, ptr, ptr, ptr],
+        "graph_finish": [ptr, ptr, u32, u32, ptr, ptr, ptr],
+    }.items():
+        fn = getattr(lib, f"paf_{name}", None)
+        if fn is not None:
+            fn.argtypes, fn.restype, fn.errcheck = args, ct.c_int, check
     return lib
+
+
+def require_graph_support():
+    lib = library()
+    if not all(hasattr(lib, name) for name in ("paf_graph_submit", "paf_graph_finish")):
+        raise RuntimeError("rebuild libnanopaf.so for CUDA graph support")
 
 
 def _view(ptr, device, shape):

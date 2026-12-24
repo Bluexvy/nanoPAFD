@@ -114,8 +114,74 @@ def test_split_against_recomputation(tmp_path, devices, optimized):
         assert llm.generate(prompts, SamplingParams(max_tokens=4)) == truncated
         assert llm.last_stats["total_rows"] == sum(len(t) - 1 for t in truncated) * 2
         assert llm.generate(prompts, SamplingParams(max_tokens=1)) == [[t[0]] for t in expected]
-        assert not any(llm.last_stats.values())
+        assert llm.last_stats["prompt_tokens"] == sum(map(len, prompts))
+        assert not any(llm.last_stats[name] for name in ("total_rows", "moe_calls", "merged_pairs", "batches"))
     assert all(p.exitcode == 0 for p in llm._workers)
     llm.close()
     with pytest.raises(RuntimeError, match="closed"):
         llm.generate([[1]])
+
+
+@pytest.mark.parametrize("devices", [(0, 1, 2), (0, 1, 2, 3)])
+def test_chunked_shared_prompts_and_online_arrivals(devices):
+    cfg = ModelConfig.tiny()
+    model = QwenMoE(cfg, "P", "cpu", torch.float32)
+    model.init_random(42)
+    prefix = [i % 127 for i in range(512)]
+    prompts = [prefix + [1], prefix + [2, 3], prefix + [4, 5, 6]]
+    expected = [_full_decode(model, tokens, 4) for tokens in prompts]
+    params = SamplingParams(4)
+    with LLMEngine(backend="cpu", devices=devices, pages=5, microbatch=2, timeout=45,
+                   min_decode_rows=2, chunk_size=128, merge=True) as engine:
+        assert engine.runtime.prefix_cache and engine.runtime.continuous
+        assert engine.generate(prompts, params) == expected
+        # Each A sees one cold prefix, plus one private suffix per request.
+        workers = len(devices) - 2
+        assert engine.last_stats["prompt_tokens"] == 3 * 512 + 6
+        assert engine.last_stats["prefill_tokens"] == workers * 512 + 6
+        assert engine.last_stats["cached_tokens"] == (3 - workers) * 512
+        assert engine.last_stats["prefill_chunks"] == 4 * workers + 3
+        assert engine.generate(prompts, params) == expected
+        assert engine.last_stats["prefill_tokens"] == 6
+        assert engine.last_stats["prefill_chunks"] == 3
+
+        # A complete last page must be replayed if there is no private suffix.
+        assert engine.generate([prefix], SamplingParams(1)) == [_full_decode(model, prefix, 1)]
+        assert engine.last_stats["cached_tokens"] == 256
+        assert engine.last_stats["prefill_tokens"] == 256
+        assert engine.is_finished() and engine.step() == []
+        first = engine.add_request(prompts[0], params)
+        assert engine.step() == [(first, expected[0][0])]
+        assert not engine.is_finished()
+        with pytest.raises(ValueError):
+            engine.add_request([], params)
+        with pytest.raises(RuntimeError, match="already generating"):
+            engine.generate([[1]])
+        second = engine.add_request(prompts[1], SamplingParams(1))
+        third = engine.add_request(prompts[2], SamplingParams(3))
+        fourth = engine.add_request([17], SamplingParams(2, temperature=0.8))
+        assert len({first, second, third, fourth}) == 4
+        result = {first: [expected[0][0]], second: [], third: [], fourth: []}
+        while not engine.is_finished():
+            for key, token in engine.step():
+                result[key].append(token)
+        assert result[first] == expected[0]
+        assert result[second] == expected[1][:1]
+        assert result[third] == expected[2][:3]
+        assert len(result[fourth]) == 2
+        assert engine.last_stats["total_rows"] == (3 + 2 + 1) * cfg.num_hidden_layers
+        assert set(engine.last_assignment) == set(result)
+        assert all(pool.used == 0 for pool in engine._pools.values())
+
+        # Fill both workers with unrelated prefixes to evict every old page.
+        for wave in (8, 10):
+            pressure = [[v] * 1021 for v in range(wave, wave + workers)]
+            assert engine.generate(pressure, SamplingParams(1)) == [
+                _full_decode(model, prompt, 1) for prompt in pressure]
+        assert engine.generate(prompts[:1], params) == expected[:1]
+        assert engine.last_stats["cached_tokens"] == 0
+        assert engine.last_stats["prefill_chunks"] == 5
+        # Prefer a warm decoder even when the rotating tie-breaker changes.
+        assert engine.generate(prompts[1:2], params) == expected[1:2]
+        assert engine.last_stats["cached_tokens"] == 512
+        assert engine.last_stats["prefill_tokens"] == 2

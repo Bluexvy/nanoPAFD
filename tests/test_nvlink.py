@@ -47,6 +47,24 @@ def _check_pair(client, ref, device, counts, layer):
         torch.testing.assert_close(actual.float(), expected.float(), rtol=0.03, atol=0.02)
 
 
+def _check_remote_chunk(cache):
+    """P reads the prior chunk back through the A-owned IPC mapping."""
+    from nanopaf.layers import PagedAttention
+
+    device = cache.device
+    table = torch.tensor([[1, 0]], device=device, dtype=torch.int32)
+    q, k, v = torch.randn(3, 269, 16, 128, device=device, dtype=torch.bfloat16)
+    for start, end in ((0, 251), (251, 269)):
+        lengths = torch.tensor([end], device=device, dtype=torch.int32)
+        attn = PagedAttention(cache, table, lengths, prefill=True, backend="flash", start=start)
+        actual = attn(0, q[start:end], k[start:end], v[start:end])
+    reference = torch.nn.functional.scaled_dot_product_attention(
+        q.float().transpose(0, 1), k.float().transpose(0, 1), v.float().transpose(0, 1),
+        is_causal=True,
+    ).transpose(0, 1)
+    torch.testing.assert_close(actual.float(), reference[251:], rtol=0.02, atol=0.02)
+
+
 @torch.inference_mode()
 def _worker(rank, barrier, channels, stopped):
     torch.cuda.set_device(rank)
@@ -78,6 +96,11 @@ def _worker(rank, barrier, channels, stopped):
         from nanopaf.layers.store_kvcache import store_kvcache
         for a, pool in enumerate(pools):
             cache = pool.kv_view(shape)
+            _check_remote_chunk(cache)
+            # Clear with the same remote store used by P, before the existing
+            # sparse-write test checks that unused slots stay untouched.
+            zeros = torch.zeros(512, 16, 128, device=device, dtype=torch.bfloat16)
+            store_kvcache(zeros, zeros, cache[0, 0], cache[1, 0], torch.arange(512, device=device))
             slots, keys = _kv_data(a, device)
             store_kvcache(keys, -keys, cache[0, 0], cache[1, 0], slots)
             del cache

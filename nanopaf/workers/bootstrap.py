@@ -1,5 +1,6 @@
 """Allocate -> exchange handles -> map -> start -> detach imports -> free exports."""
 from dataclasses import dataclass
+from contextlib import nullcontext
 import math
 import traceback
 
@@ -75,8 +76,6 @@ def _run(role, bus, runtime, shared):
         caches = {peer: cache_for(peer) for peer in peers}
     elif role in peers:
         cache = cache_for(role)
-        client = (AClient(regions[role, "in"], regions[role, "out"])
-                  if native else ReferenceClient(shared[role]))
     elif native:
         service = FService(model, [regions[a, "in"] for a in peers],
                            [regions[a, "out"] for a in peers], merge=runtime.merge)
@@ -87,9 +86,17 @@ def _run(role, bus, runtime, shared):
     if role == "F":
         run_ffn(bus, model, shared, service, merge=runtime.merge)
     elif role in peers:
-        client.control(PROBE)
-        bus.engine.put(("READY", role))
-        run_attention(role, bus, model, cache, runtime, client)
+        # Graph capture cannot use the default stream. Keep every native
+        # submit, wait and control packet on the same stream as its captures.
+        if runtime.cuda_graph:
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream) if runtime.cuda_graph else nullcontext():
+            client = (AClient(regions[role, "in"], regions[role, "out"])
+                      if native else ReferenceClient(shared[role]))
+            client.control(PROBE)
+            bus.engine.put(("READY", role))
+            run_attention(role, bus, model, cache, runtime, client)
     else:
         bus.engine.put(("READY", role))
         run_prefill(bus, model, caches, runtime)

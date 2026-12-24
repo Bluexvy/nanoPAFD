@@ -23,8 +23,11 @@ def runtime(**options):
 def test_continuous_reuses_only_released_pages():
     prompts = [[7] * n for n in (256, 256, 1, 1, 256)]
     for continuous in (True, False):
-        plan = Admission(prompts, runtime(continuous=continuous), SamplingParams(), offset=10)
+        plan = Admission(prompts, runtime(continuous=continuous, dynamic_kv=False),
+                         SamplingParams(), offset=10)
         assert plan.reserve() == {"A0": [10, 12], "A1": [11, 13]}
+        assert plan.reserved("A0", [10, 12]) == [10, 12]
+        plan.publish("A0", 10)
         plan.release("A0", [10])
         assert plan.reserve() == ({"A0": [14]} if continuous else {})
         assert plan.used["A0"] == (3 if continuous else 1)
@@ -34,19 +37,22 @@ def test_continuous_reuses_only_released_pages():
 def test_decode_threshold_admits_groups_without_stalling_running_requests():
     cfg = runtime(continuous=True, min_decode_rows=2)
     params = SamplingParams(max_tokens=4)
-    seqs = {i: Sequence(i, 5, [i], token=i, ready=i < 2, generated=1) for i in range(4)}
+    seqs = {i: Sequence(i, 5, [i], token=i, ready=i < 2, generated=1, params=params)
+            for i in range(4)}
     seqs[0].generated = 2
-    assert decode_candidates(seqs, params, cfg) == [seqs[0]]
+    assert decode_candidates(seqs, cfg) == [seqs[0]]
     seqs[2].ready = True
-    assert decode_candidates(seqs, params, cfg) == list(seqs.values())[:3]
+    assert decode_candidates(seqs, cfg) == list(seqs.values())[:3]
     seqs[1].generated = 2
     seqs[2].generated = 2
     seqs[3].ready = True
-    assert decode_candidates(seqs, params, cfg) == list(seqs.values())
+    assert decode_candidates(seqs, cfg) == list(seqs.values())
     seqs[3].ready = False
-    assert decode_candidates(seqs, SamplingParams(max_tokens=1), cfg) == list(seqs.values())[:3]
+    seqs[0].params = SamplingParams(max_tokens=1)
+    seqs[0].generated = 1
+    assert decode_candidates(seqs, cfg) == list(seqs.values())[:3]
     with pytest.raises(ValueError, match="continuous"):
-        runtime(min_decode_rows=2)
+        runtime(continuous=False, min_decode_rows=2)
 
 
 @pytest.mark.parametrize("n,m,layer,merge", [(48, 48, 0, True), (79, 49, 0, True),

@@ -4,14 +4,15 @@ import torch
 import torch.nn.functional as F
 
 
-def _sdpa(q, k, v, *, causal):
+def _sdpa(q, k, v, *, causal=False, mask=None):
     # q, k, v are [tokens, heads, head_dim]. Keep the reference GQA-capable.
     groups = q.shape[1] // k.shape[1]
     if groups > 1:
         k = k.repeat_interleave(groups, dim=1)
         v = v.repeat_interleave(groups, dim=1)
     out = F.scaled_dot_product_attention(
-        q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), is_causal=causal
+        q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1),
+        is_causal=causal, attn_mask=mask,
     )
     return out.transpose(0, 1).contiguous()
 
@@ -19,14 +20,17 @@ def _sdpa(q, k, v, *, causal):
 class PagedAttention:
     """Reuse physical write slots across all layers in one forward pass.
 
-    lengths includes the current decode token. P handles one complete prompt.
+    lengths includes the current decode token or the current prefill chunk.
+    start counts valid prefix tokens in the same page table before that chunk.
     The scheduler must own and validate the active pages before moving metadata
     to CUDA. A page remains reserved until all accesses to it are complete.
     """
 
-    def __init__(self, cache, block_table, lengths, *, prefill: bool, backend: str):
+    def __init__(self, cache, block_table, lengths, *, prefill: bool, backend: str, start=0):
         if backend not in ("torch", "flash"):
             raise ValueError(f"unknown attention backend {backend!r}")
+        if type(start) is not int or start < 0 or (start and not prefill):
+            raise ValueError("start must be a nonnegative prefill offset")
         if cache.ndim != 6 or cache.size(0) != 2 or not cache.is_contiguous():
             raise ValueError("expected contiguous [2, layers, pages, page_size, kv_heads, dim]")
         if lengths.ndim != 1 or lengths.numel() == 0 or (prefill and lengths.numel() != 1):
@@ -41,13 +45,14 @@ class PagedAttention:
         self.lengths = lengths.contiguous()
         self.page_size = cache.size(3)
         self.prefill = prefill
+        self.start = start
         self.backend = backend
         self.slots = None
 
         if not cache.is_cuda:
             for row, length in zip(self.table, self.lengths.tolist()):
                 pages = (length + self.page_size - 1) // self.page_size
-                if length < 1 or pages > row.numel():
+                if length <= start or pages > row.numel():
                     raise ValueError("sequence length outside block table")
                 if row[:pages].min() < 0 or row[:pages].max() >= cache.size(2):
                     raise ValueError("invalid physical page in active block table")
@@ -72,13 +77,22 @@ class PagedAttention:
 
     def _bind_slots(self, tokens):
         if self.prefill:
-            if tokens > self.table.size(1) * self.page_size or (
-                not self.cache.is_cuda and tokens != self.lengths.item()
+            end = self.start + tokens
+            if not tokens or end > self.table.size(1) * self.page_size or (
+                not self.cache.is_cuda and end != self.lengths.item()
             ):
-                raise ValueError("prefill requires one complete prompt")
-            pos = torch.arange(tokens, device=self.cache.device)
+                raise ValueError("prefill chunk does not match context length or block table")
+            pos = torch.arange(self.start, end, device=self.cache.device)
             page = self.table[0, pos // self.page_size]
-            if self.backend == "flash":
+            if self.start and self.backend == "torch":
+                # SDPA's built-in causal mask is upper left. Queries in a
+                # continuation align to the last tokens of the key history.
+                history = torch.arange(end, device=self.cache.device)
+                self.mask = history[None, :] <= pos[:, None]
+                prefix = history[:self.start]
+                pages = self.table[0, prefix // self.page_size]
+                self.prefix_slots = pages.long() * self.page_size + prefix % self.page_size
+            elif not self.start and self.backend == "flash":
                 self.cu_seqlens = F.pad(self.lengths, (1, 0))
         else:
             pos = self.lengths.long() - 1
@@ -105,20 +119,26 @@ class PagedAttention:
             kc.flatten(0, 1).index_copy_(0, self.slots, k)
             vc.flatten(0, 1).index_copy_(0, self.slots, v)
             if self.prefill:
+                if self.start:
+                    old_k = kc.flatten(0, 1).index_select(0, self.prefix_slots)
+                    old_v = vc.flatten(0, 1).index_select(0, self.prefix_slots)
+                    return _sdpa(q, torch.cat((old_k, k)), torch.cat((old_v, v)), mask=self.mask)
                 return _sdpa(q, k, v, causal=True)
             return self._decode_reference(q, kc, vc)
 
-        # P writes remote KV and attends to its local tensors. A writes locally,
-        # then reads the updated cache on the same stream without a second append.
+        # Only the first chunk can attend entirely to local K/V. Continuations
+        # and decode read updated pages on the store stream without appending.
         self.store(k, v, kc, vc, self.slots)
-        if self.prefill:
+        if self.prefill and not self.start:
             return self.flash_prefill(
                 q, k, v, self.cu_seqlens, self.cu_seqlens, tokens, tokens, causal=True
             )
+        # P has one sequence with T queries. A has T sequences with one each.
+        batch_dim = 0 if self.prefill else 1
         return self.flash_decode(
-            q.unsqueeze(1), kc, vc, cache_seqlens=self.lengths,
+            q.unsqueeze(batch_dim), kc, vc, cache_seqlens=self.lengths,
             block_table=self.table, causal=True,
-        ).squeeze(1)
+        ).squeeze(batch_dim)
 
     def _decode_reference(self, q, kc, vc):
         rows = []

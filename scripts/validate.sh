@@ -49,7 +49,9 @@ PY
 }
 export NANOPAF_GPU_TEST=1
 check_stage "single-GPU MoE and attention" tests/test_persistent.py \
-    tests/test_grouped_moe.py::test_grouped_cuda_graph tests/test_attention.py
+    tests/test_grouped_moe.py::test_grouped_cuda_graph tests/test_attention.py \
+    tests/test_batched_prefill.py::test_flash_packed_prefill \
+    tests/test_decode_graph.py::test_decode_graph_with_persistent_service
 export NANOPAF_NVLINK_TEST="${#devices[@]}"
 check_stage "multi-GPU KV and F transport" tests/test_nvlink.py
 if [[ -n "${2:-}" ]]; then

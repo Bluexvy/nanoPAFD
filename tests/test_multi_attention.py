@@ -44,7 +44,8 @@ def test_balance_and_capacity_per_decoder():
     assert schedule([[1]] * 96, _runtime(), params) == [
         list(range(0, 96, 2)), list(range(1, 96, 2))
     ]
-    runtime = replace(_runtime(), pages=5, microbatch=2)
+    # Without reuse the sum of logical pages equals physical occupancy.
+    runtime = replace(_runtime(), pages=5, microbatch=2, prefix_cache=False, dynamic_kv=False)
     prompts = [[1] * n for n in (256, 1, 2, 512, 123, 6, 3, 1, 7, 4, 511, 5, 8, 2, 3)]
     batches = schedule(prompts, runtime, params)
     assert sorted(i for batch in batches for i in batch) == list(range(len(prompts)))
@@ -54,28 +55,29 @@ def test_balance_and_capacity_per_decoder():
 
 
 def test_prefill_interleaves_queues_and_routes_to_correct_pool(monkeypatch):
-    runtime = _runtime()
+    runtime = replace(_runtime(), max_num_seqs=2)
     bus = Bus(Queue(), {name: Queue() for name in runtime.roles})
     inbox = bus.inbox("P")
     caches = {name: object() for name in runtime.attention_roles}
     targets = ["A0", "A1", "A0", "A1", "A0"]
     for peer in runtime.attention_roles:
-        batch = [(i, [i], [i // 2], 0.0) for i, a in enumerate(targets) if a == peer]
+        batch = [prefill_worker.Prompt(i, [i], [i // 2], 0.0)
+                 for i, a in enumerate(targets) if a == peer]
         inbox.put(("PREFILL", peer, batch))
 
-    def echo(model, cache, tokens, blocks, runtime, temperature):
-        key = tokens[0]
-        assert cache is caches[targets[key]] and blocks == [key // 2]
-        if key == 4:
-            inbox.put(("STOP",))
-        inbox.put(("KV_ACK", targets[key], key))
-        return 100 + key
+    def echo(model, cache, batch, runtime):
+        for work, size in batch:
+            assert work.start == 0 and work.tokens == [work.key] and size == 1
+            assert cache is caches[targets[work.key]] and work.blocks == [work.key // 2]
+        return [100 + work.key for work, _ in batch]
 
-    monkeypatch.setattr(prefill_worker, "prefill", echo)
+    inbox.put(("STOP",))
+    monkeypatch.setattr(prefill_worker, "prefill_batch", echo)
     prefill_worker.run_prefill(bus, None, caches, runtime)
-    for key, peer in enumerate(targets):
-        assert bus.engine.get_nowait() == ("FIRST", peer, key, 100 + key)
-        assert bus.inbox(peer).get_nowait() == ("KV_READY", key)
+    for peer, keys in (("A0", [0, 2]), ("A1", [1, 3]), ("A0", [4])):
+        assert bus.engine.get_nowait() == ("PREFILLED", peer, [(k, 1, True, 100 + k) for k in keys])
+        assert bus.inbox(peer).empty()
+    assert bus.engine.empty()
 
 
 def test_round_robin_independent_generations_and_staggered_stop():

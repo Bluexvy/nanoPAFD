@@ -31,12 +31,21 @@ METRICS = {
     "tpot_ms": "Per request (last arrival - first arrival) / (generated tokens - 1).",
     "percentiles": "Linear interpolation at (n - 1) * p on pooled samples across measured runs.",
     "scope": "Parent wall clock. No startup, prompt creation, warmup, reporting or shutdown.",
+    "cache": "All runs reuse the same prompts. Cached KV from warmup and earlier runs may be reused.",
+    "prefill_batches": "P turns per run, including recomputation after preemption.",
+    "max_prefill_batch_tokens": "Largest number of tokens processed in one P turn.",
+    "recompute_tokens": "Extra tokens processed on P to resume preempted requests.",
+    "graph_replays": "Actual CUDA Graph replays across all A workers.",
 }
 
 
-def make_prompts(batch_size, prompt_len, vocab_size, seed):
+def make_prompts(batch_size, prompt_len, vocab_size, seed, shared_prefix=0):
+    if not 0 <= shared_prefix <= prompt_len:
+        raise ValueError("shared_prefix must be between 0 and prompt_len")
     rng = Random(seed)
-    return [[rng.randrange(vocab_size) for _ in range(prompt_len)] for _ in range(batch_size)]
+    prefix = [rng.randrange(vocab_size) for _ in range(shared_prefix)]
+    return [prefix + [rng.randrange(vocab_size) for _ in range(prompt_len - shared_prefix)]
+            for _ in range(batch_size)]
 
 
 def _digest(ids):
@@ -132,7 +141,8 @@ def _environment(runtime):
 
 
 def benchmark(engine, args):
-    prompts = make_prompts(args.batch_size, args.prompt_len, engine.runtime.model.vocab_size, args.seed)
+    prompts = make_prompts(args.batch_size, args.prompt_len, engine.runtime.model.vocab_size,
+                           args.seed, args.shared_prefix)
     params = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, ignore_eos=True)
     runs = []
     for phase, count in (("warmup", args.warmup), ("measure", args.repeat)):
@@ -146,6 +156,7 @@ def benchmark(engine, args):
         "environment": _environment(engine.runtime),
         "runtime": asdict(engine.runtime),
         "workload": {"batch_size": args.batch_size, "prompt_len": args.prompt_len,
+                     "shared_prefix": args.shared_prefix,
                      "seed": args.seed, "prompt_sha256": _digest(prompts), **asdict(params),
                      "warmup": args.warmup, "repeat": args.repeat, "nvtx": args.nvtx},
         "metrics": METRICS,
@@ -161,6 +172,7 @@ def parse_args(argv=None):
     parser.add_argument("--devices", nargs="+", type=int, default=(0, 1, 2, 3), help="P A0 [A1] F")
     parser.add_argument("--batch-size", type=int, default=96, help="simultaneous requests per run")
     parser.add_argument("--prompt-len", type=int, default=128, help="input tokens per request")
+    parser.add_argument("--shared-prefix", type=int, default=0, help="number of identical leading prompt tokens")
     parser.add_argument("--max-tokens", type=int, default=16, help="exact greedy output length, ignoring EOS")
     parser.add_argument("--microbatch", type=int, default=48, help="rows per A microbatch")
     parser.add_argument("--pages", type=int, default=128, help="KV pages per A")
@@ -170,7 +182,20 @@ def parse_args(argv=None):
     parser.add_argument("--attention", choices=("torch", "flash"), help="override backend default")
     parser.add_argument("--prefill-moe", choices=("torch", "triton"), default="torch", help="P expert backend")
     parser.add_argument("--merge", action="store_true", help="enable F-side merging")
-    parser.add_argument("--continuous", action="store_true", help="enable continuous batching")
+    parser.add_argument("--continuous", action=argparse.BooleanOptionalAction, default=True,
+                        help="admit and release between decode steps")
+    parser.add_argument("--prefix-cache", action=argparse.BooleanOptionalAction, default=True,
+                        help="reuse complete prompt KV pages, including across benchmark runs")
+    parser.add_argument("--chunk-size", type=int, default=512,
+                        help="per-request token cap on P, 0 uses only the batch budget")
+    parser.add_argument("--max-num-batched-tokens", type=int, default=2048,
+                        help="token limit per prefill batch and per decode step on each A")
+    parser.add_argument("--max-num-seqs", type=int, default=256,
+                        help="sequence limit per A and per prefill batch")
+    parser.add_argument("--dynamic-kv", action=argparse.BooleanOptionalAction, default=True,
+                        help="grow KV on demand and preempt under pressure")
+    parser.add_argument("--cuda-graph", action="store_true",
+                        help="replay decode layers with CUDA Graphs on NVLink with FlashAttention")
     parser.add_argument("--min-decode-rows", type=int, default=1, help="group new arrivals during prefill")
     parser.add_argument("--nvtx", action="store_true", help="mark parent batches and P/A worker operations")
     parser.add_argument("--json", type=Path, metavar="FILE", help="also save the JSON report here")
@@ -180,6 +205,16 @@ def parse_args(argv=None):
         parser.error("--backend nvlink requires --model")
     if args.backend == "cpu" and args.nvtx:
         parser.error("--nvtx requires --backend nvlink")
+    if args.chunk_size < 0:
+        parser.error("--chunk-size must be nonnegative")
+    if min(args.max_num_batched_tokens, args.max_num_seqs) < 1:
+        parser.error("--max-num-batched-tokens and --max-num-seqs must be positive")
+    if args.cuda_graph and (args.backend != "nvlink" or args.attention == "torch"):
+        parser.error("--cuda-graph requires --backend nvlink with --attention flash")
+    if not args.continuous and args.min_decode_rows != 1:
+        parser.error("--no-continuous requires --min-decode-rows 1")
+    if not 0 <= args.shared_prefix <= args.prompt_len:
+        parser.error("--shared-prefix must be between 0 and --prompt-len")
     if args.warmup < 0 or min(args.batch_size, args.prompt_len, args.max_tokens, args.repeat) < 1:
         parser.error("use positive batch, lengths and repeat count, and nonnegative warmup")
     return args
@@ -190,6 +225,9 @@ def main():
     with LLMEngine(args.model, backend=args.backend, devices=args.devices, seed=args.seed,
                    pages=args.pages, microbatch=args.microbatch, attention=args.attention,
                    prefill_moe=args.prefill_moe, merge=args.merge, continuous=args.continuous,
+                   prefix_cache=args.prefix_cache, chunk_size=args.chunk_size,
+                   max_num_batched_tokens=args.max_num_batched_tokens, max_num_seqs=args.max_num_seqs,
+                   dynamic_kv=args.dynamic_kv, cuda_graph=args.cuda_graph,
                    nvtx=args.nvtx, min_decode_rows=args.min_decode_rows) as engine:
         report = benchmark(engine, args)
     text = json.dumps(report, indent=2, allow_nan=False)
