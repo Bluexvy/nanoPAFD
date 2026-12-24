@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nanopaf"
+version = "0.1.0"
+description = "One prefill, one decode attention, one persistent MoE worker on NVLink"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.5", "safetensors>=0.4"]
+
+[project.optional-dependencies]
+text = ["transformers>=4.46"]
+test = ["pytest>=8", "transformers>=4.46", "numpy>=1.26"]
+
+[tool.setuptools.packages.find]
+include = ["nanopaf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: requires CUDA and the compiled library"]
