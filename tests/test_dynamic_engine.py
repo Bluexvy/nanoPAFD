@@ -1,11 +1,12 @@
 """KV pressure, recovery and cancellation at real scheduler boundaries."""
 from dataclasses import replace
+from itertools import permutations
 
 import pytest
 
 from nanopaf import LLMEngine, ModelConfig, SamplingParams
 from nanopaf.config import Runtime
-from nanopaf.engine.scheduler import Admission
+from nanopaf.engine.scheduler import Admission, Cancellation
 
 
 def runtime(**options):
@@ -38,14 +39,43 @@ def test_withdraw_waiting_writer_keeps_unpublished_ancestor_pinned():
     plan = Admission([prefix + [11], longer + [21]], runtime(), SamplingParams())
     assert plan.reserve() == {"A0": [0, 1]}
     assert plan.reserved("A0", [0, 1]) == [0]
-    assert plan.cancel(1, {"A0": ()}) == (True, None)
+    assert plan.cancel(1, {"A0": ()}) == Cancellation(retired=[1])
     pool = plan.pools["A0"]
     assert pool.used == 2 and pool.match(longer + [22]) == (1, 0)
-    assert not plan.waiters and plan.cancel(0, {"A0": ()}) == (True, "A0")
+    assert not plan.waiters and plan.cancel(0, {"A0": ()}) == Cancellation(stop_prefill=[("A0", 0)])
     # The new lookup misses immediately, but the old writer is still pinned.
     assert pool.used == 2 and pool.match(prefix + [12]) == (0, 0)
     plan.release("A0", [0])
     assert pool.used == 0
+
+
+def test_cancel_prefix_chain_in_any_order_fences_only_the_running_writer():
+    prefix = [1] * 256
+    middle = prefix + [2] * 256
+    deepest = middle + [3] * 256
+    prompts = [prefix + [4], middle + [5], deepest + [6], deepest + [7]]
+    for order in permutations(range(4)):
+        plan = Admission(prompts, runtime(pages=7), SamplingParams())
+        assert plan.reserve() == {"A0": [0, 1, 2, 3]}
+        assert plan.reserved("A0", [0, 1, 2, 3]) == [0]
+        retired, stops = [], []
+        for key in order:
+            effects = plan.cancel(key, {"A0": ()})
+            assert effects is not None and plan.cancel(key, {"A0": ()}) is None
+            retired.extend(effects.retired)
+            stops.extend(effects.stop_prefill)
+        assert sorted(retired) == [1, 2, 3] and stops == [("A0", 0)]
+        assert not plan.waiters and plan.live["A0"][0].stage == "cancelling"
+        pool = plan.pools["A0"]
+        assert pool.used == 2 and pool.match(deepest + [8]) == (0, 0)
+        # The same prefix may be admitted again before P acknowledges the stop.
+        plan.add(4, prompts[0], SamplingParams())
+        assert plan.reserve() == {"A0": [4]}
+        assert set(pool.allocations[4]).isdisjoint(pool.allocations[0])
+        plan.release("A0", [0])
+        assert pool.used == 2 and pool.match(prompts[0]) == (1, 0)
+        assert plan.cancel(4, {"A0": ()}) == Cancellation(retired=[4])
+        assert not plan and pool.used == 0
 
 
 def test_preempt_replay_and_abort_parked_request():
@@ -118,6 +148,43 @@ def test_online_cancel_pending_inflight_shared_and_partial():
         assert engine.last_stats["cancelled"] == 1 and engine._pools["A0"].used == 0
         assert engine._pools["A0"].match([2] * 513) == (0, 0)
         assert len(engine.generate([[2] * 513])[0]) == 2
+
+
+@pytest.mark.parametrize("writer_first,keep_reader", [(True, False), (False, False), (True, True)])
+def test_cancel_waiting_prefix_chain(writer_first, keep_reader):
+    # The root produces page one. The waiting writer produces page two
+    # for one or two readers. A short prompt returns before either page
+    # is published, giving the controller a deterministic cancellation point.
+    params = SamplingParams(1)
+    prefix = [1] * 256
+    branch = prefix + [2] * 256
+    with LLMEngine(backend="cpu", devices=(0, 1, 2), pages=6 + int(keep_reader),
+                   chunk_size=64, timeout=30) as engine:
+        root = engine.add_request(prefix + [8], params)
+        writer = engine.add_request(branch + [9], params)
+        reader = engine.add_request(branch + [10], params)
+        survivors = {root: prefix + [8]}
+        if keep_reader:
+            survivors[engine.add_request(branch + [11], params)] = branch + [11]
+        short = engine.add_request([23], params)
+        survivors[short] = [23]
+
+        events = engine.step()
+        assert [key for key, _ in events] == [short]
+        order = (writer, reader) if writer_first else (reader, writer)
+        for key in order:
+            assert engine.cancel_request(key)
+        while not engine.is_finished():
+            events.extend(engine.step())
+
+        assert engine.last_stats["cancelled"] == 2
+        assert engine.last_stats["prefill_tokens"] == (516 if keep_reader else 258)
+        pool = engine._pools["A0"]
+        assert pool.used == 0
+        assert pool.match(branch + [12]) == ((2, 2) if keep_reader else (1, 1))
+        reference = engine.generate(survivors.values(), params)
+        expected = [(key, tokens[0]) for key, tokens in zip(survivors, reference, strict=True)]
+        assert sorted(events) == sorted(expected)
 
 
 def test_terminal_seed_cannot_starve_starter():

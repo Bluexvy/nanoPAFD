@@ -25,6 +25,8 @@ void prepare(U32 rows, bool hot) {
     for (auto& word : m.req.ready_groups) word = ~0u;  // previous batch
     plan(m);
     for (auto word : m.req.ready_groups) assert(!word);
+    assert(m.req.next_g1 == 0 && m.req.pending_groups == m.req.groups);
+    assert(m.req.total_g1 == m.req.shared_groups * n1s + (m.req.groups - m.req.shared_groups) * n1r);
     if (!hot && rows == cap) assert(m.req.groups == max_blocks);
 }
 
@@ -45,6 +47,58 @@ void all_ready() {
         }
     }
     for (auto word : m.req.ready_groups) assert(!word);
+    assert(m.req.pending_groups == 0);
+}
+
+// One claim per CTA per round. Hold back one G1 publisher until its peers
+// have exhausted all other work, without depending on host thread timing.
+void delayed_publish(U32 rows, U32 late) {
+    prepare(rows, false);
+    constexpr U32 workers = 264;
+    U32 held = workers;
+    U32 seen[max_blocks]{};
+    auto record = [&](Tile t) {
+        assert(t.phase == Phase::down && t.group < m.req.groups && t.column < n2);
+        assert(!(seen[t.group] & (1u << t.column)));
+        seen[t.group] |= 1u << t.column;
+    };
+    for (;;) {
+        std::vector<U32> finished;
+        bool progress = false;
+        for (U32 w = 0; w < workers; ++w) {
+            if (w == held) continue;
+            const Tile t = try_claim(m, w);
+            if (t.phase == Phase::waiting) continue;
+            progress = true;
+            if (t.phase == Phase::gate_up) {
+                if (t.group == late && t.column == 0) held = w;
+                else finished.push_back(t.group);
+            } else {
+                assert(t.group != late);
+                record(t);
+            }
+        }
+        if (!progress) break;
+        for (U32 g : finished) publish(m, g);
+    }
+    assert(held < workers && m.req.pending_groups == 1);
+    for (U32 w = 0; w < workers; ++w)
+        if (w != held) assert(try_claim(m, w).phase == Phase::waiting);
+    assert(m.req.next_g1 == m.req.total_g1);
+
+    // Sixteen distinct waiting CTAs can take the last group's down tiles
+    // before the publisher has a chance to claim even one of them.
+    publish(m, late);
+    for (U32 i = 1; i <= n2; ++i) {
+        assert(m.req.pending_groups == 1);
+        const Tile t = try_claim(m, (held + i) % workers);
+        assert(t.group == late);
+        record(t);
+    }
+    assert(m.req.pending_groups == 0);
+    for (U32 w = 0; w < workers; ++w) assert(try_claim(m, w).phase == Phase::idle);
+    assert(m.req.next_g1 == m.req.total_g1);
+    for (U32 g = 0; g < m.req.groups; ++g) assert(seen[g] == (1u << n2) - 1);
 }
 
 void stress(U32 workers, U32 round) {
@@ -78,6 +132,8 @@ void stress(U32 workers, U32 round) {
     for (U32 w = 0; w < workers; ++w) threads.emplace_back(run, w);
     start.store(true, std::memory_order_release);
     for (auto& t : threads) t.join();
+    assert(m.req.pending_groups == 0);
+    assert(m.req.next_g1 >= m.req.total_g1 && m.req.next_g1 <= m.req.total_g1 + workers);
     for (auto word : m.req.ready_groups) assert(!word);
     for (U32 g = 0; g < m.req.groups; ++g) {
         assert(m.state[g].filled == m.group[g].width / bn1);
@@ -88,6 +144,9 @@ void stress(U32 workers, U32 round) {
 
 int main() {
     all_ready();
+    delayed_publish(1, 0);  // shared
+    delayed_publish(1, 4);  // routed
+    for (U32 late : {31, 32, 63, 64, 95}) delayed_publish(cap, late);
     for (U32 workers : {1, 2, 4, 8, 16, 32}) {
         for (U32 round = 0; round < 16; ++round) {
             U32 rows[] = {1, 48, 128, 128};
@@ -95,5 +154,5 @@ int main() {
             stress(workers, round);
         }
     }
-    std::puts("PASS 96 ready groups, 96 threaded tile schedules");
+    std::puts("PASS 96 ready groups, 7 delayed publishers, 96 threaded tile schedules");
 }

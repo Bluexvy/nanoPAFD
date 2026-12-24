@@ -40,6 +40,13 @@ def create_pools(runtime):
             for peer in runtime.attention_roles}
 
 
+@dataclass
+class Cancellation:
+    """Effects of one accepted user cancellation, including unused ancestors."""
+    retired: list[int] = field(default_factory=list)
+    stop_prefill: list[tuple[str, int]] = field(default_factory=list)
+
+
 class Admission:
     """A scheduling session. KV pools can outlive a session on the same engine."""
 
@@ -213,38 +220,53 @@ class Admission:
         self.peak_pages[peer] = max(self.peak_pages[peer], pool.used)
         return active
 
-    def cancel(self, key, in_flight):
-        """Return (accepted, P worker to notify or None)."""
+    def cancel(self, key, in_flight) -> Cancellation | None:
+        """Cancel once. A shared writer stays live until its last reader leaves."""
         for queue in (self.pending, *self.parked.values()):
             for i, (other, _) in enumerate(queue):
                 if other == key:
                     del queue[i]
-                    return True, None
+                    return Cancellation(retired=[key])
         for peer, live in self.live.items():
             if key not in live:
                 continue
             req = live[key]
             if req.cancelled:
-                return False, None
+                return None
             req.cancelled = True
             if key in in_flight[peer] or self.waiters.get(key):
-                # The final consumer fence or a shared prefix writer still
-                # owes a reply. Discard the sampled token when it arrives.
-                return True, None
-            pool = self.pools[peer]
+                return Cancellation()  # Await the decode fence or the last reader.
+            return self._drop_unused(peer, key)
+        return None
+
+    def _drop_unused(self, peer, key):
+        """Prune cancelled leaves, dropping each child's pins before its parents."""
+        result = Cancellation()
+        pool = self.pools[peer]
+        live = self.live[peer]
+        unused = [key]
+        while unused:
+            current = unused.pop()
+            req = live[current]
             if req.stage == "prefill":
-                pool.withdraw(key)
+                # P may still be writing. Unindex now, release only after
+                # CANCELLED or a racing final PREFILLED reply.
+                pool.withdraw(current)
                 req.stage = "cancelling"
-                return True, peer
-            if req.stage == "waiting":
-                pool.withdraw(key)
-                for producer in pool.dependencies[key]:
-                    self.waiters[producer].remove(key)
-                    if not self.waiters[producer]:
+                result.stop_prefill.append((peer, current))
+                continue
+            if req.stage in ("reserving", "waiting"):
+                pool.withdraw(current)
+                for producer in pool.dependencies[current]:
+                    readers = self.waiters[producer]
+                    readers.remove(current)
+                    if not readers:
                         del self.waiters[producer]
-            self.release(peer, [key])
-            return True, None
-        return False, None
+                        if live[producer].cancelled:
+                            unused.append(producer)
+            self.release(peer, [current])
+            result.retired.append(current)
+        return result
 
 
 def schedule(prompts, runtime, sampling):

@@ -6,12 +6,13 @@
 #else
 # include <atomic>
 # include <bit>
+# include <thread>
 # define PAF_TILE
 #endif
 
 namespace paf::moe {
 
-enum class Phase : U32 { idle, gate_up, down };
+enum class Phase : U32 { idle, gate_up, down, waiting };
 struct Tile {
     Phase phase;
     U32 group, column;
@@ -39,7 +40,9 @@ PAF_TILE inline void publish(Metadata& m, U32 group) {
     }
 }
 
-PAF_TILE inline Tile claim(Metadata& m, U32 worker) {
+// A single probe. An empty bitmap can mean that the last G1 producers
+// are still running, so it cannot be used as the termination condition.
+PAF_TILE inline Tile try_claim(Metadata& m, U32 worker) {
     const Request& r = m.req;
     // Rotate the starting word and bit across CTAs. The common no-G2 path
     // now reads three index words regardless of how many groups are active.
@@ -63,7 +66,13 @@ PAF_TILE inline Tile claim(Metadata& m, U32 worker) {
                 const U32 left = bits & (bits - 1);
                 if (mask.compare_exchange_weak(bits, left, orders::memory_order_acq_rel,
                                                orders::memory_order_relaxed)) {
-                    if (!left) word.fetch_and(~flag, orders::memory_order_relaxed);
+                    if (!left) {
+                        word.fetch_and(~flag, orders::memory_order_relaxed);
+                        // Exactly one decrement per group, by the winner of
+                        // its last bit. The existing grid barrier still fences
+                        // the actual G2 stores before combine().
+                        Counter(m.req.pending_groups).fetch_sub(1, orders::memory_order_relaxed);
+                    }
                     return {Phase::down, g, low_bit(bits)};
                 }
             }
@@ -71,16 +80,35 @@ PAF_TILE inline Tile claim(Metadata& m, U32 worker) {
         if (++w == group_words) w = 0;
     }
 
-    const U32 t = Counter(m.req.next_g1).fetch_add(1, orders::memory_order_relaxed);
-    const U32 first_routed = r.shared_groups * n1s;
-    if (t < first_routed) return {Phase::gate_up, t / n1s, t % n1s};
-    const U32 j = t - first_routed;
-    const U32 g = r.shared_groups + j / n1r;
-    if (g < r.groups) return {Phase::gate_up, g, j % n1r};
+    // Racing fetches may overshoot once per CTA. Pollers stop writing this
+    // cache line as soon as they observe exhaustion.
+    Counter next(m.req.next_g1);
+    if (next.load(orders::memory_order_relaxed) < r.total_g1) {
+        const U32 t = next.fetch_add(1, orders::memory_order_relaxed);
+        if (t < r.total_g1) {
+            const U32 first_routed = r.shared_groups * n1s;
+            if (t < first_routed) return {Phase::gate_up, t / n1s, t % n1s};
+            const U32 j = t - first_routed;
+            return {Phase::gate_up, r.shared_groups + j / n1r, j % n1r};
+        }
+    }
 
-    // All G1 tiles are already issued. A still-running G1 publisher always
-    // calls claim again, so even the last group is drained before grid.sync().
-    return {Phase::idle, 0, 0};
+    const U32 pending = Counter(m.req.pending_groups).load(orders::memory_order_relaxed);
+    return {pending ? Phase::waiting : Phase::idle, 0, 0};
+}
+
+PAF_TILE inline Tile claim(Metadata& m, U32 worker) {
+    // Only the CTA leader polls. All CTAs in this cooperative grid are
+    // resident, so a sleeping leader cannot prevent a publisher from running.
+    for (;;) {
+        const Tile tile = try_claim(m, worker);
+        if (tile.phase != Phase::waiting) return tile;
+#if defined(__CUDACC__)
+        __nanosleep(64);
+#else
+        std::this_thread::yield();
+#endif
+    }
 }
 
 #if defined(__CUDACC__)

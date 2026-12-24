@@ -150,7 +150,9 @@ A defers each FFN wait until the result is needed for the next layer. Eager exec
 
 With `--cuda-graph`, each A uses the first real decode step of a row count for warmup. The next step captures and replays embedding, attention, routing, native A–F submissions and waits, residual additions and logits. Sampling stays outside the graph. Each replay refreshes IDs, lengths and physical page numbers. Device kernels derive ping/pong slots and generations from the current call count so intervening control packets cannot cause stale waits. Each A retains up to four exact row counts. Capture and recapture incur overhead, so check the replay counter alongside latency.
 
-F tracks up to 96 row groups in three 32-bit words. A CTA can check these words for ready down projections without scanning every group. Each ready group has a separate 16-bit work mask. A successful atomic claim grants one CTA exclusive ownership of one down tile. The [host tests](tests/host/) exercise the same request planner and tile allocation code using C++17 and C++20 respectively. GPU synchronization still requires the hardware tests above.
+F tracks up to 96 row groups in three 32-bit words. Each ready group has a 16-bit work mask. A successful atomic claim grants one CTA exclusive ownership of one down tile. Once all gate/up tiles have been issued, idle CTA leaders keep polling for late down tiles. Each group stays pending until a CTA claims its last down tile. A grid barrier ensures all down projections have finished before the combine step.
+
+The [host tests](tests/host/) exercise the same request planner and tile allocation code using C++17 and C++20 respectively. They delay the final gate/up tile of a group to verify that other CTAs can share the remaining work. GPU synchronization still requires the hardware tests above.
 
 ### Python API
 
@@ -193,7 +195,7 @@ if __name__ == "__main__":
 
 `step()` processes pending admissions and returns a list of `(request_id, token_id)` pairs when an event produces tokens. It can return an empty list when the last request retires. Drain until `is_finished()` before calling `generate` or `stream`. Online IDs increase across calls. During an online session, `last_assignment` retains active placements and up to one full wave of recently retired IDs.
 
-`cancel_request(id)` returns true once for an active or queued online request. It suppresses subsequent tokens immediately. A queued or parked request can be removed directly. In-flight pages stay pinned until the worker reports completion. A prefill producing shared pages for another request finishes those writes. Keep calling `step()` until the remaining work drains.
+`cancel_request(id)` returns true once for an active or queued online request and suppresses subsequent tokens immediately. A cancelled prefix writer stays active while other requests need its pages. When its last reader leaves, the engine removes any cancelled writers that are still waiting along the dependency chain and asks P to stop any work already dispatched for them. In-flight pages stay pinned until the worker acknowledges cancellation or reports completion. Keep calling `step()` until the remaining work drains.
 
 ### Trace a 128-token prompt through the second generated token
 

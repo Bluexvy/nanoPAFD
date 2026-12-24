@@ -289,14 +289,14 @@ class LLMEngine:
         if self._plan is None or type(request_id) is not int:
             return False
         try:
-            accepted, peer = self._plan.cancel(request_id, self._in_flight)
-            if not accepted:
+            effects = self._plan.cancel(request_id, self._in_flight)
+            if effects is None:
                 return False
             self._stats["cancelled"] += 1
-            if peer is not None:
-                self.bus.inbox("P").put(("CANCEL", peer, request_id))
-            elif not any(request_id in live for live in self._plan.live.values()):
-                self._remember_retirement(request_id)
+            for peer, key in effects.stop_prefill:
+                self.bus.inbox("P").put(("CANCEL", peer, key))
+            for key in effects.retired:
+                self._remember_retirement(key)
             self._need_admit = True
             if not self._plan:
                 self._snapshot()

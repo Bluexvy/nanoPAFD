@@ -55,7 +55,8 @@ struct Request {
     U32 size, layer, rows;
     Op op;
     bool failed;
-    U32 shared_groups, groups, next_g1;
+    U32 shared_groups, groups, next_g1, total_g1;
+    U32 pending_groups;  // includes unpublished groups until their last G2 claim
     U32 ready_groups[group_words];
 
     // X and coefficients remain in their original packets. Only the packed
@@ -161,6 +162,8 @@ PAF_SCHED inline void plan(Metadata& m) {
             m.state[r.groups++] = {0, 0};
         }
     }
+    r.total_g1 = r.shared_groups * n1s + (r.groups - r.shared_groups) * n1r;
+    r.pending_groups = r.groups;
 }
 
 template<class Load>

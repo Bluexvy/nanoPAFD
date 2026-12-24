@@ -53,9 +53,11 @@ void verify_plan() {
     }
     assert(total == r.rows && r.groups <= max_blocks && meta.start[experts] == total * topk);
     bool seen[cap * topk]{}, shared[cap]{};
+    U32 g1 = 0;
     for (U32 i = 0; i < r.groups; ++i) {
         auto& g = meta.group[i];
         assert(g.rows && g.rows <= bm);
+        g1 += g.width / bn1;
         for (U32 j = 0; j < g.rows; ++j) {
             U32 t = source_row(meta, g, j);
             assert(t < total);
@@ -72,6 +74,7 @@ void verify_plan() {
             }
         }
     }
+    assert(r.total_g1 == g1 && !r.next_g1 && r.pending_groups == r.groups);
     for (U32 t = 0; t < total; ++t) assert(shared[t]);
     for (U32 q = 0; q < total * topk; ++q) assert(seen[q]);
 }
