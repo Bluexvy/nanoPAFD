@@ -1,4 +1,4 @@
-"""One in-order A stream, up to two outstanding F calls, one persistent F grid."""
+"""Each A owns a stream and two slots. All clients share a single persistent F grid."""
 from dataclasses import dataclass
 
 import torch
@@ -85,6 +85,8 @@ class AClient:
 
 class FService:
     def __init__(self, model, inputs, outputs):
+        if len(inputs) not in (1, 2) or len(inputs) != len(outputs):
+            raise ValueError("expected one input/output region pair for each A")
         self.model, self.inputs, self.outputs = model, inputs, outputs
         layers = [model.expert_weights(i) for i in range(model.config.num_hidden_layers)]
         if len(layers) != 24 or any(
@@ -99,7 +101,8 @@ class FService:
 
     def launch(self):
         self.stream.wait_stream(torch.cuda.current_stream())
-        library().paf_launch(self.table.data_ptr(), self.inputs.ptr, self.outputs.ptr,
+        second = (self.inputs[1].ptr, self.outputs[1].ptr) if len(self.inputs) == 2 else (None, None)
+        library().paf_launch(self.table.data_ptr(), self.inputs[0].ptr, self.outputs[0].ptr, *second,
                              self.workspace.data_ptr(), self.stream.cuda_stream)
 
     def join(self):

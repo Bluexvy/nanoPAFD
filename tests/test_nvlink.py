@@ -1,4 +1,4 @@
-"""Three-process IPC smoke without checkpoint files. Opt in on three NVLink GPUs."""
+"""Checkpoint-free IPC smoke. NANOPAF_NVLINK_TEST=1 uses 1P2A1F, 3 uses 1P1A1F."""
 from dataclasses import replace
 from math import prod
 import os
@@ -24,86 +24,112 @@ def _one_layer(device):
     return f
 
 
+def _kv_data(peer, device):
+    # Different payloads, page order and partially filled final pages per A.
+    rows = 261 + 12 * peer
+    slots = (torch.arange(rows, device=device) + 256 * (1 - peer)) % 512
+    keys = (torch.arange(rows * 2048, device=device) % 211) - 100 + peer * 17
+    return slots, keys.reshape(rows, 16, 128).bfloat16()
+
+
+def _check_pair(client, ref, device, counts, layer):
+    calls = []
+    for n in counts:
+        x = torch.randn(n, 2048, device=device, dtype=torch.bfloat16)
+        residual = x * 0.1
+        probs, ids = torch.randn(n, 60, device=device).softmax(-1).topk(4)
+        ids, probs = ids.int(), probs.bfloat16()
+        t = client.submit(layer, x, ids, probs)
+        calls.append((t, residual, x, ids, probs))
+    for t, residual, x, ids, probs in calls:
+        actual = client.finish_add(t, residual)
+        expected = residual + ref.experts(layer, x, ids, probs)
+        torch.testing.assert_close(actual.float(), expected.float(), rtol=0.03, atol=0.02)
+
+
 @torch.inference_mode()
-def _worker(rank, barrier, p, a, f):
+def _worker(rank, barrier, channels, stopped):
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     device = torch.device("cuda", rank)
     shape = (2, 1, 2, 256, 16, 128)
     size = 2 * prod(shape)
+    f_rank = len(channels) + 1
     if rank == 0:
-        kv = IPCBuffer(size, p.get())
-    elif rank == 1:
-        kv, output = IPCBuffer(size), IPCBuffer(OUTPUT_BYTES)
-        p.put(kv.handle)
-        f.put(output.handle)
-        inputs = IPCBuffer(INPUT_BYTES, a.get())
-        client = AClient(inputs, output)
-        ref = _one_layer(device)
+        pools = [IPCBuffer(size, kv_q.get()) for kv_q, _, _ in channels]
+    elif rank == f_rank:
+        inputs = [IPCBuffer(INPUT_BYTES) for _ in channels]
+        for buf, (_, in_q, _) in zip(inputs, channels):
+            in_q.put(buf.handle)
+        outputs = [IPCBuffer(OUTPUT_BYTES, out_q.get()) for _, _, out_q in channels]
+        service = FService(_one_layer(device), inputs, outputs)
     else:
-        inputs = IPCBuffer(INPUT_BYTES)
-        a.put(inputs.handle)
-        output = IPCBuffer(OUTPUT_BYTES, f.get())
-        service = FService(_one_layer(device), inputs, output)
+        peer = rank - 1
+        kv_q, in_q, out_q = channels[peer]
+        kv, output = IPCBuffer(size), IPCBuffer(OUTPUT_BYTES)
+        kv_q.put(kv.handle)
+        out_q.put(output.handle)
+        remote = IPCBuffer(INPUT_BYTES, in_q.get())
+        client = AClient(remote, output)
+        ref = _one_layer(device)
 
-    if rank != 2:
-        cache = kv.kv_view(shape)
-        slots = (torch.arange(261, device=device) + 256) % 512
-        keys = ((torch.arange(261 * 2048, device=device) % 211) - 100).reshape(261, 16, 128)
-        keys = keys.to(torch.bfloat16)
     barrier.wait()
     if rank == 0:
         from nanopaf.layers.store_kvcache import store_kvcache
-        store_kvcache(keys, -keys, cache[0, 0], cache[1, 0], slots)
+        for a, pool in enumerate(pools):
+            cache = pool.kv_view(shape)
+            slots, keys = _kv_data(a, device)
+            store_kvcache(keys, -keys, cache[0, 0], cache[1, 0], slots)
+            del cache
         torch.cuda.synchronize()
     barrier.wait()
-    if rank == 1:
-        assert torch.equal(cache[0, 0].flatten(0, 1)[slots], keys)
-        assert torch.equal(cache[1, 0].flatten(0, 1)[slots], -keys)
-        assert not cache[:, 0, 0, 5:].count_nonzero().item()
-        client.control(PROBE)
-        for counts in ((48, 1), (128, 17)):
-            calls = []
-            for n in counts:
-                x = torch.randn(n, 2048, device=device, dtype=torch.bfloat16)
-                residual = x * 0.1
-                probs, ids = torch.randn(n, 60, device=device).softmax(-1).topk(4)
-                ids, probs = ids.int(), probs.bfloat16()
-                t = client.submit(23, x, ids, probs)
-                calls.append((t, residual, x, ids, probs))
-            for t, residual, x, ids, probs in calls:
-                actual = client.finish_add(t, residual)
-                expected = residual + ref.experts(23, x, ids, probs)
-                torch.testing.assert_close(actual.float(), expected.float(), rtol=0.03, atol=0.02)
-        client.control(STOP)
-    elif rank == 2:
+    if rank == 0:
+        for pool in pools:
+            pool.close()
+    elif rank == f_rank:
         service.launch()
         service.join()
+        for buf in outputs:
+            buf.close()
+    else:
+        cache = kv.kv_view(shape)
+        slots, keys = _kv_data(peer, device)
+        assert torch.equal(cache[0, 0].flatten(0, 1)[slots], keys)
+        assert torch.equal(cache[1, 0].flatten(0, 1)[slots], -keys)
+        assert not cache[:, 0, peer, len(slots) - 256:].count_nonzero().item()
+        del cache
+        torch.cuda.manual_seed(2026 + peer)
+        client.control(PROBE)
+        if peer:
+            client.control(PROBE)  # offset the two clients' slot/generation counters
+        _check_pair(client, ref, device, (17, 48) if peer else (48, 1), 23 - peer)
+        if peer:
+            assert stopped.wait(timeout=120), "A0 did not receive its STOP acknowledgement"
+        _check_pair(client, ref, device, (1, 128) if peer else (128, 17), peer)
+        client.control(STOP)
+        if not peer:
+            stopped.set()
+        remote.close()
 
     torch.cuda.synchronize()
-    if rank != 2:
-        del cache
-    if rank == 0:
-        kv.close()
-    elif rank == 1:
-        inputs.close()
-    else:
-        output.close()
     barrier.wait()
-    if rank == 1:
+    if rank == f_rank:
+        for buf in inputs:
+            buf.close()
+    elif rank != 0:
         kv.close()
         output.close()
-    elif rank == 2:
-        inputs.close()
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(os.getenv("NANOPAF_NVLINK_TEST") != "1", reason="opt-in NVLink test")
-def test_three_gpu_remote_kv_and_moe():
-    check_nvlink((0, 1, 2))
+@pytest.mark.skipif(os.getenv("NANOPAF_NVLINK_TEST") not in ("1", "3", "4"), reason="opt-in NVLink test")
+def test_remote_kv_and_moe():
+    world = 3 if os.getenv("NANOPAF_NVLINK_TEST") == "3" else 4
+    check_nvlink(tuple(range(world)))
     ctx = mp.get_context("spawn")
-    args = (ctx.Barrier(3, timeout=150), ctx.Queue(), ctx.Queue(), ctx.Queue())
-    children = [ctx.Process(target=_worker, args=(rank, *args)) for rank in range(3)]
+    channels = [(ctx.Queue(), ctx.Queue(), ctx.Queue()) for _ in range(world - 2)]
+    args = (ctx.Barrier(world, timeout=150), channels, ctx.Event())
+    children = [ctx.Process(target=_worker, args=(rank, *args)) for rank in range(world)]
     try:
         for child in children:
             child.start()

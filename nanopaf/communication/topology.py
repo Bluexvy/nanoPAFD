@@ -69,13 +69,14 @@ def _check_pairs(devices, lib):
             raise RuntimeError(f"cuda:{device} at PCI {bus} missing from nvidia-smi")
         mapped[device] = name
 
+    prefill, ffn = devices[0], devices[-1]
     for src, dst in permutations(devices, 2):
         pair = f"cuda:{src} ({mapped[src]}) -> cuda:{dst} ({mapped[dst]})"
         link = links.get((mapped[src], mapped[dst]), "missing")
         if not re.fullmatch(r"NV[1-9]\d*", link):
             raise RuntimeError(f"{pair} requires NVLink, nvidia-smi topo -m reports {link}")
-        # Only A and F use peer atomics for the ready/done handshake.
-        atomics = devices[0] not in (src, dst)
+        # Only F and each A exchange ready/done signals. A-to-A needs no atomics.
+        atomics = ffn in (src, dst) and prefill not in (src, dst)
         try:
             lib.paf_check_pair(src, dst, int(atomics))
         except RuntimeError as exc:
@@ -83,11 +84,12 @@ def _check_pairs(devices, lib):
             raise RuntimeError(f"{pair} requires {requirement}: {exc}") from exc
 
 
-def check_nvlink(devices: tuple[int, int, int]) -> None:
-    """Indices are CUDA ordinals in P/A/F order, respecting CUDA_VISIBLE_DEVICES."""
+def check_nvlink(devices: tuple[int, ...] = (0, 1, 2, 3)) -> None:
+    """Visible CUDA ordinals in P/A0/A1/F or P/A0/F order."""
     count = torch.cuda.device_count()
-    if len(devices) != 3 or len(set(devices)) != 3 or any(d < 0 or d >= count for d in devices):
-        raise RuntimeError(f"Need three distinct visible GPUs, got {devices} with {count} visible")
+    if (len(devices) not in (3, 4) or len(set(devices)) != len(devices)
+            or any(d < 0 or d >= count for d in devices)):
+        raise RuntimeError(f"Need three or four distinct visible GPUs, got {devices} with {count} visible")
     for device in devices:
         major, minor = torch.cuda.get_device_capability(device)
         if major < 8:

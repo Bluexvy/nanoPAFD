@@ -13,7 +13,13 @@ def pages_for(prompt, max_tokens):
 def schedule(prompts, runtime, sampling):
     if not prompts:
         raise ValueError("empty batch")
-    batches, wave, used = [], [], 0
+    # Plan up to one local batch per A at a time. Balance reserved pages and
+    # request counts. The next planned batch may run on *any* idle A.
+    batches = []
+    peers = range(len(runtime.attention_roles))
+    waves = [[] for _ in peers]
+    used = [0 for _ in peers]
+    row_limit = 2 * runtime.microbatch
     for index, tokens in enumerate(prompts):
         if not tokens or any(type(x) is not int or not 0 <= x < runtime.model.vocab_size for x in tokens):
             raise ValueError(f"invalid prompt {index}")
@@ -22,12 +28,17 @@ def schedule(prompts, runtime, sampling):
         need = pages_for(len(tokens), sampling.max_tokens)
         if need > runtime.pages:
             raise ValueError(f"prompt {index} needs {need} pages but only {runtime.pages} available")
-        if used + need > runtime.pages or len(wave) == 2 * runtime.microbatch:
-            batches.append(wave)
-            wave, used = [], 0
-        wave.append(index)
-        used += need
-    return batches + [wave]
+        available = [a for a in peers if used[a] + need <= runtime.pages
+                     and len(waves[a]) < row_limit]
+        if not available:
+            batches.extend(waves)
+            waves = [[] for _ in peers]
+            used = [0 for _ in peers]
+            available = peers
+        target = min(available, key=lambda a: (used[a], len(waves[a])))
+        waves[target].append(index)
+        used[target] += need
+    return batches + [w for w in waves if w]
 
 
 class BlockManager:

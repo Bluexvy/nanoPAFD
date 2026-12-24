@@ -40,13 +40,16 @@ def library():
         "open": [ct.POINTER(ptr), ptr],
         "close": [ptr],
         "free": [ptr],
-        "launch": [ptr] * 5,
+        "launch": [ptr] * 7,
         "submit": [ptr, u32, u64, u64, u32, u32, u32, ptr, ptr, ptr, ptr],
         "finish": [ptr, u32, u64, u64, u32, ptr, ptr, ptr],
     }.items():
         fn = getattr(lib, f"paf_{name}")
         fn.argtypes, fn.restype, fn.errcheck = args, ct.c_int, check
-    lib.paf_layout(1, INPUT_BYTES, OUTPUT_BYTES, WORKSPACE_BYTES)
+    try:
+        lib.paf_layout(2, INPUT_BYTES, OUTPUT_BYTES, WORKSPACE_BYTES)
+    except RuntimeError as exc:
+        raise RuntimeError("incompatible native library, rebuild libnanopaf.so for ABI v2") from exc
     return lib
 
 

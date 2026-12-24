@@ -1,5 +1,5 @@
 #pragma once
-// nanoPAF v1. Shared C++ / CUDA wire layout. Little-endian, no pointers on the wire.
+// nanoPAF v2. Shared C++ / CUDA wire layout. Little-endian, no pointers on the wire.
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <cstddef>
@@ -14,8 +14,8 @@
 namespace paf {
 using U32 = std::uint32_t;
 using U64 = std::uint64_t;
-constexpr U32 version = 1, cap = 128, hidden = 2048, topk = 4, experts = 60;
-constexpr U32 num_layers = 24, slots = 2, max_blocks = 96;
+constexpr U32 version = 2, cap = 128, hidden = 2048, topk = 4, experts = 60;
+constexpr U32 num_layers = 24, max_peers = 2, slots = 2, max_blocks = 96;
 enum class Op : U32 { probe = 1, moe = 2, stop = 3 };
 
 struct alignas(128) Header {
@@ -58,13 +58,17 @@ PAF_HD constexpr bool valid(const Header& h, U32 s, U64 expected) {
 }
 
 // Device-local descriptors, NOT part of the wire format.
-// All pointers refer to allocations on F. BF16 buffers are represented as raw storage.
+// The BF16 weights reside on F. Only the output addresses point to A.
 struct LayerView {
     const void *routed_gate_up, *routed_down, *shared_gate_up, *shared_down, *shared_gate;
 };
+struct Peer {
+    unsigned char *input, *output;  // separate input_pool and output_pool for each A
+};
 struct ServiceArgs {
     const LayerView* layers;   // device table of 24 entries
-    unsigned char *input, *output, *workspace;
+    Peer peers[max_peers];
+    unsigned char* workspace;
 };
 
 __device__ inline U64* ready(unsigned char* input, U32 s) {

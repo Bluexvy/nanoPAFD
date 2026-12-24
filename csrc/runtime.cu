@@ -83,9 +83,11 @@ int paf_open(void** p, const cudaIpcMemHandle_t* handle) {
 int paf_close(void* p) { return cudaIpcCloseMemHandle(p); }
 int paf_free(void* p) { return cudaFree(p); }
 
-int paf_launch(const LayerView* layers, Byte* input, Byte* output, Byte* workspace,
-               cudaStream_t stream) {
-    return launch_service({layers, input, output, workspace}, stream);
+int paf_launch(const LayerView* layers, Byte* in0, Byte* out0, Byte* in1, Byte* out1,
+               Byte* workspace, cudaStream_t stream) {
+    if (!layers || !workspace || !in0 || !out0 || (in1 == nullptr) != (out1 == nullptr) ||
+        in0 == in1 || out0 == out1) return cudaErrorInvalidValue;
+    return launch_service({layers, {{in0, out0}, {in1, out1}}, workspace}, stream);
 }
 
 int paf_submit(Byte* input, U32 slot, U64 gen, U64 call, U32 op, U32 layer, U32 rows,

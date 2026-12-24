@@ -56,7 +56,10 @@ def test_native_layout_if_built():
         pytest.skip("Linux shared library")
     lib = library()
     with pytest.raises(RuntimeError, match="paf_layout"):
-        lib.paf_layout(1, 1, 1, 1)
+        lib.paf_layout(1, 1055104, 1048704, 5384 * 1024)
+    # A malformed second client must fail before launching any CUDA work.
+    with pytest.raises(RuntimeError, match="paf_launch"):
+        lib.paf_launch(1, 2, 3, 4, None, 5, None)
 
 
 def _local_attention(layer, q, k, v):
@@ -76,14 +79,15 @@ def _full_decode(model, prompt, steps):
     return tokens[len(prompt):]
 
 
-def test_three_process_against_recomputation(tmp_path):
+@pytest.mark.parametrize("devices", [(0, 1, 2), (0, 1, 2, 3)])
+def test_split_against_recomputation(tmp_path, devices):
     from safetensors.torch import save_file
 
     model = QwenMoE(ModelConfig.tiny(), "P", "cpu", torch.float32)
     model.init_random(9527)
     # Includes page crossing, 2 in-flight slots, non-full microbatches,
     # page reuse across waves and a second generate on the same workers.
-    prompts = [[i % 128 for i in range(n)] for n in (256, 3, 8, 129, 90, 1, 2)]
+    prompts = [[i % 128 for i in range(n)] for n in (256, 3, 8, 129, 90, 1, 2, 5, 7, 11, 16)]
     expected = [_full_decode(model, prompt, 4) for prompt in prompts]
     eos = expected[0][0]
     assert any(tokens[0] != eos for tokens in expected)
@@ -92,12 +96,13 @@ def test_three_process_against_recomputation(tmp_path):
     save_file({key: value.clone() for key, value in model.named_weights()},
               tmp_path / "model.safetensors")
 
-    with LLMEngine(tmp_path, backend="cpu", pages=5, microbatch=2, timeout=45) as llm:
-        assert len({p.pid for p in llm._workers}) == 3
+    with LLMEngine(tmp_path, backend="cpu", devices=devices, pages=5, microbatch=2, timeout=45) as llm:
+        assert len({p.pid for p in llm._workers}) == len(devices)
         with pytest.raises(ValueError):
             llm.generate([[]])
         outputs = llm.generate(prompts, SamplingParams(max_tokens=4, ignore_eos=True))
         assert outputs == expected
+        assert set(llm.last_assignment.values()) == set(llm.runtime.attention_roles)
         truncated = [t[:t.index(eos) + 1] if eos in t else t for t in expected]
         assert llm.generate(prompts, SamplingParams(max_tokens=4)) == truncated
         assert llm.generate(prompts, SamplingParams(max_tokens=1)) == [[t[0]] for t in expected]

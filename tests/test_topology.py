@@ -55,6 +55,35 @@ def test_permuted_visible_devices(snapshot, monkeypatch):
     assert lib.calls == {(1, 0, 0), (0, 1, 0), (1, 2, 0), (2, 1, 0), (0, 2, 1), (2, 0, 1)}
 
 
+@pytest.mark.parametrize("devices", [None, (3, 0, 2, 1)])
+def test_two_attention_gpus(snapshot, monkeypatch, devices):
+    lib = FakeCUDA()
+    lib.buses += ("0000:1a:00.0",)
+    snapshot["topo", "-m"] = MATRIX.replace("PIX", "NV18").replace("SYS", "NV18")
+    monkeypatch.setattr(topo.torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(topo.torch.cuda, "get_device_capability", lambda _: (9, 0))
+    monkeypatch.setattr(native, "library", lambda: lib)
+    if devices is None:
+        topo.check_nvlink()
+        devices = (0, 1, 2, 3)
+    else:
+        topo.check_nvlink(devices)
+
+    p, a0, a1, f = devices
+    assert lib.calls == {
+        (p, a0, 0), (a0, p, 0), (p, a1, 0), (a1, p, 0), (p, f, 0), (f, p, 0),
+        (a0, a1, 0), (a1, a0, 0),
+        (a0, f, 1), (f, a0, 1), (a1, f, 1), (f, a1, 1),
+    }
+
+
+@pytest.mark.parametrize("devices", [(0, 1), (0, 1, 2, 3, 4), (0, 1, 1, 3), (0, 1, 2, 4)])
+def test_invalid_device_selection(monkeypatch, devices):
+    monkeypatch.setattr(topo.torch.cuda, "device_count", lambda: 4)
+    with pytest.raises(RuntimeError, match="distinct visible GPUs"):
+        topo.check_nvlink(devices)
+
+
 def test_one_bad_direction(snapshot):
     snapshot["topo", "-m"] = MATRIX.replace("GPU2    NV18", "GPU2    PHB")
     with pytest.raises(RuntimeError, match=r"GPU2.*GPU0.*PHB"):

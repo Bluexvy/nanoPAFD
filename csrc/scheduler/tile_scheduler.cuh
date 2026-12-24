@@ -21,8 +21,9 @@ struct alignas(16) GroupState {
 };
 
 struct Request {
-    U64 expected[slots], call_id;
-    U32 slot, layer, rows;
+    U64 expected[max_peers][slots], call_id;
+    U32 live_mask, next_peer, next_slot[max_peers];
+    U32 peer, slot, layer, rows;
     Op op;
     bool failed;
     U32 shared_groups, groups, next_g1;

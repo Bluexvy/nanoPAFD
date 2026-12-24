@@ -17,24 +17,36 @@ from .prefill_worker import run_prefill
 @dataclass
 class Bus:
     engine: object
-    p: object
-    a: object
-    f: object
+    queues: dict
 
     def inbox(self, role):
-        return getattr(self, role.lower())
+        return self.queues[role]
+
+
+def ipc_plan(role, peers):
+    """Region identity includes the A that uses it, even for F-owned input."""
+    if role == "P":
+        return [], [(a, "kv") for a in peers]
+    if role == "F":
+        return [(a, "in") for a in peers], [(a, "out") for a in peers]
+    if role in peers:
+        return [(role, "kv"), (role, "out")], [(role, "in")]
+    raise ValueError(f"unknown worker {role}")
 
 
 @torch.inference_mode()
 def _run(role, bus, runtime, shared):
     torch.set_num_threads(1)
     native = runtime.backend == "nvlink"
+    peers = runtime.attention_roles
     device = torch.device("cpu")
     if native:
-        device = torch.device("cuda", runtime.devices["PAF".index(role)])
+        device = torch.device("cuda", runtime.devices[runtime.roles.index(role)])
         torch.cuda.set_device(device)
-    torch.manual_seed(runtime.seed)
-    model = QwenMoE(runtime.model, role, device, torch.bfloat16 if native else torch.float32)
+    # Avoid identical sampling streams in the two decoders. Weight init is
+    # separately seeded and must agree on every copy of a parameter.
+    torch.manual_seed(runtime.seed + (peers.index(role) if role in peers else 0))
+    model = QwenMoE(runtime.model, role[0], device, torch.bfloat16 if native else torch.float32)
     if runtime.path:
         model.load_weights(runtime.path)
     else:
@@ -42,51 +54,57 @@ def _run(role, bus, runtime, shared):
 
     shape = runtime.model.cache_shape(runtime.pages)
     sizes = {"kv": 2 * math.prod(shape), "in": INPUT_BYTES, "out": OUTPUT_BYTES}
-    owns = {"P": (), "A": ("kv", "out"), "F": ("in",)}
-    imports = {"P": ("kv",), "A": ("in",), "F": ("out",)}
+    owns, imports = ipc_plan(role, peers)
     regions = {}
     if native:
-        regions = {name: IPCBuffer(sizes[name]) for name in owns[role]}
+        regions = {key: IPCBuffer(sizes[key[1]]) for key in owns}
     inbox = bus.inbox(role)
     bus.engine.put(("OFFER", role, {k: v.handle for k, v in regions.items()}))
     command, handles = inbox.get()
     if command != "CONNECT":
         raise RuntimeError("expected CONNECT")
     if native:
-        for name in imports[role]:
-            regions[name] = IPCBuffer(sizes[name], handles[name])
-    cache = client = service = None
-    if role in ("P", "A"):
-        cache = regions["kv"].kv_view(shape) if native else shared.cache
-    if role == "A":
-        client = AClient(regions["in"], regions["out"]) if native else ReferenceClient(shared)
-    if role == "F" and native:
-        service = FService(model, regions["in"], regions["out"])
+        for key in imports:
+            regions[key] = IPCBuffer(sizes[key[1]], handles[key])
+
+    def cache_for(peer):
+        return regions[peer, "kv"].kv_view(shape) if native else shared[peer].cache
+
+    caches = cache = client = service = None
+    if role == "P":
+        caches = {peer: cache_for(peer) for peer in peers}
+    elif role in peers:
+        cache = cache_for(role)
+        client = (AClient(regions[role, "in"], regions[role, "out"])
+                  if native else ReferenceClient(shared[role]))
+    elif native:
+        service = FService(model, [regions[a, "in"] for a in peers],
+                           [regions[a, "out"] for a in peers])
     bus.engine.put(("MAPPED", role))
     if inbox.get() != ("START",):
         raise RuntimeError("expected START")
 
     if role == "F":
         run_ffn(bus, model, shared, service)
-    elif role == "A":
+    elif role in peers:
         client.control(PROBE)
         bus.engine.put(("READY", role))
-        run_attention(bus, model, cache, runtime, client)
+        run_attention(role, bus, model, cache, runtime, client)
     else:
         bus.engine.put(("READY", role))
-        run_prefill(bus, model, cache, runtime)
+        run_prefill(bus, model, caches, runtime)
 
     if native:
         torch.cuda.synchronize(device)
-        del cache, client, service
-        for name in imports[role]:
-            regions[name].close()
+        del caches, cache, client, service
+        for key in imports:
+            regions[key].close()
     bus.engine.put(("DETACHED", role))
     if inbox.get() != ("FREE",):
         raise RuntimeError("expected FREE")
     if native:
-        for name in owns[role]:
-            regions[name].close()
+        for key in owns:
+            regions[key].close()
 
 
 def run_worker(role, bus, runtime, shared):

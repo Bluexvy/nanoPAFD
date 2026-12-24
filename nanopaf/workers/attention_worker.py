@@ -3,11 +3,12 @@ from ..engine.scheduler import BlockManager, Sequence, pages_for
 from .forward import decode
 
 
-def run_attention(bus, model, cache, runtime, client):
+def run_attention(role, bus, model, cache, runtime, client):
     pool = BlockManager(runtime.pages)
     seqs = {}
+    inbox = bus.inbox(role)
     while True:
-        command, *args = bus.a.get()
+        command, *args = inbox.get()
         if command == "STOP" and not seqs:
             client.control(STOP)
             return
@@ -16,17 +17,18 @@ def run_attention(bus, model, cache, runtime, client):
             for key, length in requests:
                 pages = pages_for(length, params.max_tokens)
                 seqs[key] = Sequence(key, length, pool.reserve(key, pages))
-            bus.engine.put(("RESERVED", {k: s.blocks for k, s in seqs.items()}))
+            bus.engine.put(("RESERVED", role, {k: s.blocks for k, s in seqs.items()}))
             continue
         key = args[0]
         if command == "SEED":
             seqs[key].seed(args[1])
         elif command == "KV_READY" and not seqs[key].ready:
             seqs[key].ready = True
-            bus.p.put(("KV_ACK", key))
+            bus.inbox("P").put(("KV_ACK", role, key))
         else:
             raise RuntimeError(f"unexpected A command {command}")
-        # Separate queues can deliver the seed and publication in either order.
+        # P and Engine can publish to our inbox in either order. Wait only for
+        # this decoder's local batch, independent of other A workers.
         if not all(s.ready and s.token is not None for s in seqs.values()):
             continue
         active = list(seqs.values())
@@ -39,8 +41,8 @@ def run_attention(bus, model, cache, runtime, client):
                 seq.length += 1
                 seq.generated += 1
                 seq.token = token
-            bus.engine.put(("TOKENS", [(s.request, s.token) for s in active]))
+            bus.engine.put(("TOKENS", role, [(s.request, s.token) for s in active]))
         for key in seqs:
             pool.release(key)
         seqs.clear()
-        bus.engine.put(("DRAINED",))
+        bus.engine.put(("DRAINED", role))

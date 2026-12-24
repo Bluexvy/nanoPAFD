@@ -1,4 +1,5 @@
 """Parent owns admission, user-visible tokens, health checks and lifetime."""
+from collections import deque
 from importlib.util import find_spec
 from pathlib import Path
 from queue import Empty
@@ -14,7 +15,7 @@ from .scheduler import schedule
 
 
 class LLMEngine:
-    def __init__(self, model=None, *, backend="nvlink", devices=(0, 1, 2), pages=128,
+    def __init__(self, model=None, *, backend="nvlink", devices=(0, 1, 2, 3), pages=128,
                  microbatch=48, seed=42, attention=None, timeout=300.0):
         if model is None and backend != "cpu":
             raise ValueError("pass a local Qwen1.5-MoE-A2.7B checkpoint for nvlink")
@@ -38,10 +39,12 @@ class LLMEngine:
         self._workers = []
         self._next = 0
         ctx = mp.get_context("spawn")
-        self.bus = Bus(*(ctx.Queue() for _ in range(4)))
-        self.shared = Shared.create(ctx, self.runtime) if backend == "cpu" else None
+        self.last_assignment = {}
+        self.bus = Bus(ctx.Queue(), {role: ctx.Queue() for role in self.runtime.roles})
+        self.shared = ({role: Shared.create(ctx, self.runtime) for role in self.runtime.attention_roles}
+                       if backend == "cpu" else None)
         try:
-            for role in "PAF":
+            for role in self.runtime.roles:
                 p = ctx.Process(name=f"nanoPAF-{role}", target=run_worker,
                                 args=(role, self.bus, self.runtime, self.shared), daemon=True)
                 p.start()
@@ -58,7 +61,7 @@ class LLMEngine:
             raise
 
     def _broadcast(self, *msg):
-        for role in "PAF":
+        for role in self.runtime.roles:
             self.bus.inbox(role).put(msg)
 
     def _receive(self):
@@ -78,7 +81,7 @@ class LLMEngine:
                 return msg
 
     def _barrier(self, name):
-        waiting = set("PAF")
+        waiting = set(self.runtime.roles)
         messages = []
         while waiting:
             msg = self._receive()
@@ -93,34 +96,57 @@ class LLMEngine:
         if self._closed or self._busy:
             raise RuntimeError("engine closed or already generating")
         prompts = [list(tokens) for tokens in prompts]
-        waves = schedule(prompts, self.runtime, params)
+        pending = deque(schedule(prompts, self.runtime, params))
         offset = self._next
         self._next += len(prompts)
+        self.last_assignment = {}
+        active = {}
+
+        def admit(peer):
+            if not pending:
+                return
+            indices = pending.popleft()
+            requests = [(offset + i, len(prompts[i])) for i in indices]
+            active[peer] = {key for key, _ in requests}
+            self.last_assignment.update((i, peer) for i in indices)
+            self.bus.inbox(peer).put(("RESERVE", requests, params))
+
         self._busy = True
         try:
-            for wave in waves:
-                requests = [(offset + i, len(prompts[i])) for i in wave]
-                self.bus.a.put(("RESERVE", requests, params))
-                command, blocks = self._receive()
-                if command != "RESERVED":
-                    raise RuntimeError("missing KV reservation")
-                for i in wave:
-                    key = offset + i
-                    self.bus.p.put(("PREFILL", key, prompts[i], blocks[key], params.temperature))
+            peers = self.runtime.attention_roles
+            start = offset % len(peers)
+            for peer in peers[start:] + peers[:start]:
+                admit(peer)
 
-                while True:
-                    command, *args = self._receive()
-                    if command == "FIRST":
-                        key, token = args
-                        self.bus.a.put(("SEED", key, token))
+            # Each A advances through RESERVE -> PREFILL -> DECODE independently.
+            # A fast decoder may take another batch while its peer is still busy.
+            while active:
+                command, peer, *args = self._receive()
+                if peer not in active:
+                    raise RuntimeError(f"unexpected {command} from idle {peer}")
+                if command == "RESERVED":
+                    blocks, = args
+                    if blocks.keys() != active[peer]:
+                        raise RuntimeError(f"wrong reservation set from {peer}")
+                    batch = [(key, prompts[key - offset], pages, params.temperature)
+                             for key, pages in blocks.items()]
+                    self.bus.inbox("P").put(("PREFILL", peer, batch))
+                elif command == "FIRST":
+                    key, token = args
+                    if key not in active[peer]:
+                        raise RuntimeError("unexpected seed destination")
+                    self.bus.inbox(peer).put(("SEED", key, token))
+                    yield key - offset, token
+                elif command == "TOKENS":
+                    for key, token in args[0]:
+                        if key not in active[peer]:
+                            raise RuntimeError("token belongs to another decoder")
                         yield key - offset, token
-                    elif command == "TOKENS":
-                        for key, token in args[0]:
-                            yield key - offset, token
-                    elif command == "DRAINED":
-                        break
-                    else:
-                        raise RuntimeError(f"unexpected engine message {command}")
+                elif command == "DRAINED":
+                    del active[peer]
+                    admit(peer)
+                else:
+                    raise RuntimeError(f"unexpected engine message {command}")
         except BaseException:
             # An abandoned iterator must never leave replies for the next batch.
             self._abort()
@@ -137,9 +163,13 @@ class LLMEngine:
         return outputs
 
     def _release(self):
-        for q in (self.bus.engine, self.bus.p, self.bus.a, self.bus.f):
+        for q in (self.bus.engine, *self.bus.queues.values()):
             q.cancel_join_thread()
             q.close()
+        if self.shared:
+            for buffers in self.shared.values():
+                buffers.client.close()
+                buffers.server.close()
         self.shared = None
         self._closed = True
 

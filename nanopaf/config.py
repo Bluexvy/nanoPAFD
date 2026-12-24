@@ -1,4 +1,4 @@
-"""Supported Qwen2MoE checkpoint and the fixed v1 device contract."""
+"""Supported Qwen2MoE checkpoint and single-node device order."""
 from dataclasses import dataclass, fields
 import json
 from math import isfinite
@@ -86,21 +86,33 @@ class Runtime:
     model: ModelConfig
     path: str | None
     backend: str
-    devices: tuple[int, int, int]
+    devices: tuple[int, ...]  # P, A0, [A1], F
     pages: int
     seed: int
     microbatch: int
     attention: str
 
+    @property
+    def attention_roles(self):
+        return tuple(f"A{i}" for i in range(len(self.devices) - 2))
+
+    @property
+    def roles(self):
+        return ("P", *self.attention_roles, "F")
+
     def __post_init__(self):
+        if (len(self.devices) not in (3, 4)
+                or any(type(d) is not int or d < 0 for d in self.devices)
+                or len(set(self.devices)) != len(self.devices)):
+            raise ValueError("expected distinct devices in P, A0, [A1], F order")
         if self.backend not in ("cpu", "nvlink") or self.attention not in ("torch", "flash"):
             raise ValueError("unsupported runtime")
         if self.pages < 1 or not 1 <= self.microbatch <= MAX_ROWS:
             raise ValueError("pages must be positive and microbatch must be in [1,128]")
         if self.backend == "nvlink":
             self.model.check_native()
-            if not self.path or len(self.devices) != 3 or len(set(self.devices)) != 3 or min(self.devices) < 0:
-                raise ValueError("nvlink needs a checkpoint and three distinct CUDA devices")
+            if not self.path:
+                raise ValueError("nvlink needs a checkpoint")
         elif self.attention != "torch":
             raise ValueError("CPU requires torch attention")
 

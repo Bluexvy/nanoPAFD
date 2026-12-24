@@ -1,5 +1,7 @@
 """CPU-only functional transport. The CUDA path never sends layer messages."""
 from dataclasses import dataclass
+from collections import deque
+from multiprocessing.connection import wait
 
 import torch
 
@@ -62,18 +64,25 @@ class ReferenceClient:
         return residual + self.shared.y[t.slot, :t.rows]
 
 
-def serve(shared, model):
-    expected = [1, 1]
-    while True:
+def serve(peers, model):
+    """Rotate among ready pipes. Each pipe already preserves its own FIFO order."""
+    active = deque(peers)
+    expected = {name: [1, 1] for name in peers}
+    while active:
+        ready = wait([peers[name].server for name in active])
+        while peers[active[0]].server not in ready:
+            active.rotate(-1)
+        name = active.popleft()
+        shared = peers[name]
         op, layer, t = shared.server.recv()
         s = t.slot
-        if op not in (MOE, PROBE, STOP) or expected[s] != t.generation:
+        if op not in (MOE, PROBE, STOP) or expected[name][s] != t.generation:
             raise RuntimeError("unexpected CPU request")
-        expected[s] += 1
+        expected[name][s] += 1
+        if op != STOP:
+            active.append(name)
         if op in (PROBE, STOP):
             shared.server.send(t)
-            if op == STOP:
-                return
             continue
         result = model.experts(layer, shared.x[s, :t.rows], shared.ids[s, :t.rows],
                                shared.probs[s, :t.rows])

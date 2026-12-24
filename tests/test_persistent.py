@@ -33,8 +33,8 @@ def _routes():
 
 
 @torch.inference_mode()
-def _run():
-    from nanopaf.communication.native import library
+def _run(num_clients):
+    from nanopaf.communication.native import INPUT_BYTES, OUTPUT_BYTES, WORKSPACE_BYTES, library
 
     lib = library()
     torch.cuda.set_device(0)
@@ -45,50 +45,74 @@ def _run():
     model.init_random(271)
     ptrs = [t.data_ptr() for t in model.expert_weights(0)]
     table = torch.tensor([ptrs] * 24, device="cuda", dtype=torch.int64)
-    # Sizes from protocol.cuh. Keep all allocations alive until STOP.
-    packet = torch.zeros(1_055_104, device="cuda", dtype=torch.uint8)
-    output = torch.zeros(1_048_704, device="cuda", dtype=torch.uint8)
-    workspace = torch.zeros(5384 * 1024, device="cuda", dtype=torch.uint8)
-    service, client = torch.cuda.Stream(), torch.cuda.Stream()
-    stream = client.cuda_stream
-    cases = []
-    # Warm up Torch/cuBLAS and compute every reference *before* launching a
-    # service that could block synchronizing allocations or lazy kernel loads.
-    for rows in _routes():
-        ids = torch.tensor(rows, device="cuda", dtype=torch.int32)
-        x = torch.randn((len(rows), 2048), device="cuda", dtype=dtype)
-        residual = torch.randn_like(x) * 0.05
-        probs = torch.tensor([0.25, 0.16, 0.09, 0.05], device="cuda", dtype=dtype)
-        probs = probs.repeat(len(rows), 1)  # deliberately not renormalized
-        expected = residual + model.experts(0, x, ids, probs)
-        cases.append((x, ids, probs, residual, torch.empty_like(x), expected))
+    clients = range(num_clients)
+    packets = [torch.zeros(INPUT_BYTES, device="cuda", dtype=torch.uint8) for _ in clients]
+    outputs = [torch.zeros(OUTPUT_BYTES, device="cuda", dtype=torch.uint8) for _ in clients]
+    workspace = torch.zeros(WORKSPACE_BYTES, device="cuda", dtype=torch.uint8)
+    service = torch.cuda.Stream()
+    streams = [torch.cuda.Stream() for _ in clients]
+    cases = {}
+    # Warm up Torch/cuBLAS before launching a persistent service. The clients
+    # have different payloads and row counts even for the same slot/generation.
+    for a in clients:
+        for i, rows in enumerate(_routes()):
+            ids = torch.tensor(rows, device="cuda", dtype=torch.int32)
+            x = torch.randn((len(rows), 2048), device="cuda", dtype=dtype)
+            residual = torch.randn_like(x) * 0.05
+            probs = torch.tensor([0.25, 0.16, 0.09, 0.05], device="cuda", dtype=dtype)
+            probs = probs.repeat(len(rows), 1)  # deliberately not renormalized
+            expected = residual + model.experts(0, x, ids, probs)
+            cases[a, (i + 2 * a) % 4] = x, ids, probs, residual, torch.empty_like(x), expected
     torch.cuda.synchronize()
 
-    def control(op, generation):
-        echo = 2**40 + op
-        lib.paf_submit(packet.data_ptr(), 0, generation, echo, op, 0, 0,
+    def control(a, op, generation, slot=0):
+        stream = streams[a].cuda_stream
+        echo = 2**40 + 100 * a + 10 * slot + op
+        lib.paf_submit(packets[a].data_ptr(), slot, generation, echo, op, 0, 0,
                        None, None, None, stream)
-        lib.paf_finish(output.data_ptr(), 0, generation, echo, 0, None, None, stream)
+        lib.paf_finish(outputs[a].data_ptr(), slot, generation, echo, 0, None, None, stream)
 
-    lib.paf_launch(table.data_ptr(), packet.data_ptr(), output.data_ptr(),
-                   workspace.data_ptr(), service.cuda_stream)
-    control(1, 1)  # PROBE
-    for batch in range(2):
-        # Submit both slots before waiting for either result. PROBE advanced
-        # only slot zero, so each slot follows an independent generation.
+    # PROBE advances slot 0 on both clients and slot 1 on A1 only.
+    first_generation = ((2, 1), (2, 2))
+
+    def submit_pair(a, batch):
         for slot in (0, 1):
             i = 2 * batch + slot
-            x, ids, probs, *_ = cases[i]
-            lib.paf_submit(packet.data_ptr(), slot, batch + 2 - slot, 100 + i,
+            x, ids, probs, *_ = cases[a, i]
+            generation = first_generation[a][slot] + batch
+            lib.paf_submit(packets[a].data_ptr(), slot, generation, 100 * (a + 1) + i,
                            2, (0, 23, 12, 7)[i], x.size(0), x.data_ptr(),
-                           ids.data_ptr(), probs.data_ptr(), stream)
+                           ids.data_ptr(), probs.data_ptr(), streams[a].cuda_stream)
+
+    def finish_pair(a, batch):
         for slot in (1, 0):
-            _, _, _, residual, dst, _ = cases[2 * batch + slot]
-            lib.paf_finish(output.data_ptr(), slot, batch + 2 - slot, 0,
-                           dst.size(0), residual.data_ptr(), dst.data_ptr(), stream)
-    control(3, 4)  # STOP must acknowledge and return uniformly from the grid.
+            _, _, _, residual, dst, _ = cases[a, 2 * batch + slot]
+            generation = first_generation[a][slot] + batch
+            lib.paf_finish(outputs[a].data_ptr(), slot, generation, 0,
+                           dst.size(0), residual.data_ptr(), dst.data_ptr(), streams[a].cuda_stream)
+
+    lib.paf_launch(table.data_ptr(), packets[0].data_ptr(), outputs[0].data_ptr(),
+                   packets[1].data_ptr() if num_clients == 2 else None,
+                   outputs[1].data_ptr() if num_clients == 2 else None,
+                   workspace.data_ptr(), service.cuda_stream)
+    for a in clients:
+        control(a, 1, 1)
+        if a:
+            control(a, 1, 1, slot=1)
+    # Queue all four calls before consuming either client's results.
+    for a in clients:
+        submit_pair(a, 0)
+    for a in clients:
+        finish_pair(a, 0)
+    for a in clients:
+        submit_pair(a, 1)
+        finish_pair(a, 1)
+        control(a, 3, 4)
+        streams[a].synchronize()
+        if a + 1 < num_clients:
+            assert not service.query(), "A0 STOP terminated the service while A1 was active"
     torch.cuda.synchronize()
-    for *_, dst, expected in cases:
+    for *_, dst, expected in cases.values():
         actual, ref = dst.float(), expected.float()
         torch.testing.assert_close(actual, ref, rtol=0.03, atol=0.02)
         row_error = (actual - ref).norm(dim=1) / ref.norm(dim=1)
@@ -97,15 +121,16 @@ def _run():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(os.getenv("NANOPAF_GPU_TEST") != "1", reason="opt-in single-GPU MoE check")
-def test_persistent_single_gpu():
+@pytest.mark.parametrize("num_clients", [1, 2])
+def test_persistent_single_gpu(num_clients):
     # A stuck poll or grid barrier must not hang the test runner.
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, CUDA_MODULE_LOADING="EAGER", CUDA_LAUNCH_BLOCKING="0",
                NANOPAF_LOOPBACK="1")
     env["PYTHONPATH"] = os.pathsep.join((str(root), env.get("PYTHONPATH", "")))
-    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve())],
+    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(num_clients)],
                    env=env, cwd=root, timeout=120, check=True)
 
 
 if __name__ == "__main__":
-    _run()
+    _run(int(sys.argv[1]) if len(sys.argv) > 1 else 2)
