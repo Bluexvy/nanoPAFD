@@ -1,65 +1,57 @@
-#include "tiles.cuh"
-#include <cooperative_groups.h>
-#include <cstdlib>
+#include "service.cuh"
+#include <cstring>
 
 namespace paf::moe {
 
-__global__ void persistent(const __grid_constant__ ServiceArgs args) {
-    auto grid = cooperative_groups::this_grid();
-    const bool leader = blockIdx.x == 0 && threadIdx.x == 0;
-    __shared__ Scratch scratch;
-    Workspace& ws = *reinterpret_cast<Workspace*>(args.workspace);
-    Request& r = ws.meta.req;
-    if (leader) initialize(r, args);
-    while (true) {
-        if (leader) {
-            while (!poll(ws.meta, args, [](U64* flag) { return acquire(flag); }))
-                __nanosleep(128);
-        }
-        grid.sync();  // broadcast one or two input descriptors and one plan
-
-        const bool stop = r.live_mask == 0;
-        if (!r.failed && r.op == Op::moe) {
-            const LayerView& w = args.layers[r.layer];
-            shared_gate(ws.meta, w);
-            run_tiles(scratch, ws, w);
-            grid.sync();  // all down tiles and shared gates are complete
-            combine(ws);
-        } else if (leader && !r.failed) {
-            control_reply(r, args);
-        }
-
-        grid.sync();  // collect all remote stores before either done signal
-        if (leader)
-            complete(r, args, [](U64* flag, U64 value) { release(flag, value); });
-        if (stop) return;
+struct Wmma {
+    struct Params {};
+    using Storage = Scratch;
+    static constexpr U32 shared_rows = bm;
+    __device__ void init(Storage&) {}
+    __device__ void run(Storage& scratch, Workspace& ws, const LayerView& w, const Params&) {
+        run_tiles(scratch, ws, w);
     }
-}
+};
+
+#if PAF_HAS_HOPPER
+cudaError_t launch_hopper(ServiceArgs, cudaStream_t, int);
+#endif
 
 }  // namespace paf::moe
+
+// Resolve without touching a CUDA context so that preflight and benchmarks
+// can report the same backend the F process will use.
+extern "C" int paf_f_kernel(int major, int minor) {
+    const char* name = std::getenv("NANOPAF_F_KERNEL");
+    const bool supported = PAF_HAS_HOPPER && major == 9 && minor == 0;
+    if (!name || std::strcmp(name, "auto") == 0) return supported ? 1 : 0;
+    if (std::strcmp(name, "wmma") == 0) return 0;
+    if (std::strcmp(name, "hopper") == 0) return supported ? 1 : -2;
+    return -1;
+}
 
 namespace paf {
 
 cudaError_t launch_service(ServiceArgs args, cudaStream_t stream) {
-    int device, blocks;
+    int device;
     cudaError_t status = cudaGetDevice(&device);
     if (status != cudaSuccess) return status;
     cudaDeviceProp prop{};
     status = cudaGetDeviceProperties(&prop, device);
     if (status != cudaSuccess) return status;
     if (!prop.cooperativeLaunch || prop.major < 8) return cudaErrorNotSupported;
-    status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks, moe::persistent, moe::threads, 0);
-    if (status != cudaSuccess) return status;
-    if (blocks == 0) return cudaErrorLaunchOutOfResources;
-    // All CTAs must be resident together. Cap at two to limit grid overhead.
-    // In single-GPU tests only, leave room for an independent sender kernel.
-    const char* test = std::getenv("NANOPAF_LOOPBACK");
-    const int grid = test && test[0] == '1' ? (prop.multiProcessorCount + 1) / 2
-                                            : prop.multiProcessorCount * (blocks < 2 ? blocks : 2);
-    void* params[] = {&args};
-    return cudaLaunchCooperativeKernel(
-        reinterpret_cast<const void*>(moe::persistent), grid, moe::threads, params, 0, stream);
+
+    const int kernel = paf_f_kernel(prop.major, prop.minor);
+    if (kernel == -1) return cudaErrorInvalidValue;
+    if (kernel == -2) return cudaErrorNotSupported;
+#if PAF_HAS_HOPPER
+    // sm_90a has no forward-compatible ISA guarantee. Fail closed on a
+    // forced backend; never hide a tensor-map/launch error with a retry.
+    if (kernel == 1)
+        return moe::launch_hopper(args, stream, prop.multiProcessorCount);
+#endif
+    moe::Wmma::Params params{};
+    return moe::launch_grid<moe::Wmma>(args, stream, prop.multiProcessorCount, params);
 }
 
 }  // namespace paf

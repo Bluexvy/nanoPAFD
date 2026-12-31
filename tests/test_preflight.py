@@ -30,13 +30,14 @@ def test_torch_only_and_memory(monkeypatch, capsys, ids):
     monkeypatch.setattr(torch.version, "cuda", "12.6")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     seen = []
-    monkeypatch.setattr(pf, "check_nvlink", seen.append)
+    monkeypatch.setattr(pf, "check_nvlink", lambda devices: seen.append(devices) or "hopper")
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d: (40 << 30, 40 << 30))
     assert pf.main(["--attention", "torch", "--devices", *map(str, ids)]) == 0
     assert seen == [ids]
     out = capsys.readouterr().out
     assert f"P cuda:{ids[0]}" in out and "26.67 GiB minimum" in out
     assert f"F cuda:{ids[-1]}" in out
+    assert f"F cuda:{ids[-1]} kernel=hopper" in out
     assert out.count("7.92 GiB minimum") == len(ids) - 2
 
 

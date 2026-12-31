@@ -66,6 +66,22 @@ def library():
     return lib
 
 
+def f_kernel(capability):
+    """Resolve the F kernel using the same dispatch as the native launch."""
+    select = getattr(library(), "paf_f_kernel", None)
+    if select is None:  # A pre-Hopper ABI v3 library has only WMMA.
+        if os.getenv("NANOPAF_F_KERNEL", "auto") in ("auto", "wmma"):
+            return "wmma"
+        raise RuntimeError("rebuild libnanopaf.so to select NANOPAF_F_KERNEL")
+    select.argtypes, select.restype = [ct.c_int, ct.c_int], ct.c_int
+    kernel = select(*capability)
+    if kernel == -2:
+        raise RuntimeError("NANOPAF_F_KERNEL=hopper needs an SM90 F GPU and -DNANOPAF_HOPPER=ON")
+    if kernel not in (0, 1):
+        raise ValueError("NANOPAF_F_KERNEL must be auto, wmma or hopper")
+    return ("wmma", "hopper")[kernel]
+
+
 def require_graph_support():
     lib = library()
     if not all(hasattr(lib, name) for name in ("paf_graph_submit", "paf_graph_finish")):

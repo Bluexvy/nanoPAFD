@@ -12,6 +12,8 @@
 namespace paf::moe {
 
 constexpr U32 bm = 16, bn1 = 64, bn2 = 128, bk = 64;
+constexpr U32 hopper_shared_bm = 48;
+static_assert(hopper_shared_bm >= bm);  // the WMMA group bound covers both plans
 constexpr U32 routed_width = 1408, shared_width = 5632;
 constexpr U32 n1r = routed_width / bn1, n1s = shared_width / bn1, n2 = hidden / bn2;
 constexpr U32 group_words = (max_blocks + 31) / 32;
@@ -131,7 +133,7 @@ PAF_SCHED inline bool count_routes(Metadata& m, const Part& part) {
     return true;
 }
 
-PAF_SCHED inline void plan(Metadata& m) {
+PAF_SCHED inline void plan(Metadata& m, U32 shared_bm = bm) {
     Request& r = m.req;
     m.start[0] = 0;
     for (U32 e = 0; e < experts; ++e) {
@@ -148,7 +150,6 @@ PAF_SCHED inline void plan(Metadata& m) {
     }
 
     // Issue shared first so its longer down projections can overlap routed work.
-    r.shared_groups = (r.rows + bm - 1) / bm;
     r.groups = 0;
     r.next_g1 = 0;
     for (U32 w = 0; w < group_words; ++w) r.ready_groups[w] = 0;
@@ -156,18 +157,20 @@ PAF_SCHED inline void plan(Metadata& m) {
         const U32 e = i == 0 ? experts : i - 1;
         const U32 count = i == 0 ? r.rows : m.count[e];
         const U32 base = i == 0 ? 0 : m.start[e];
-        for (U32 j = 0; j < count; j += bm) {
-            const U32 rows = count - j < bm ? count - j : bm;
+        const U32 step = i == 0 ? shared_bm : bm;
+        for (U32 j = 0; j < count; j += step) {
+            const U32 rows = count - j < step ? count - j : step;
             m.group[r.groups] = {e, base + j, rows, i == 0 ? shared_width : routed_width};
             m.state[r.groups++] = {0, 0};
         }
+        if (i == 0) r.shared_groups = r.groups;
     }
     r.total_g1 = r.shared_groups * n1s + (r.groups - r.shared_groups) * n1r;
     r.pending_groups = r.groups;
 }
 
 template<class Load>
-PAF_SCHED inline bool poll(Metadata& m, const ServiceArgs& args, Load load) {
+PAF_SCHED inline bool poll(Metadata& m, const ServiceArgs& args, Load load, U32 shared_bm = bm) {
     Request& r = m.req;
     Part& a = r.parts[0];
     for (U32 i = 0; i < max_peers; ++i) {
@@ -208,7 +211,7 @@ PAF_SCHED inline bool poll(Metadata& m, const ServiceArgs& args, Load load) {
                 }
             }
         }
-        plan(m);
+        plan(m, shared_bm);
         return true;
     }
     return false;

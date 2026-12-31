@@ -4,7 +4,9 @@ nanoPAF is a single-node inference engine for studying **prefill, decode attenti
 
 The default **1P2A1F** configuration uses four GPUs. Pass three device IDs to run **1P1A1F** as a baseline. Both layouts use one process per GPU with tensor and expert parallelism set to 1.
 
-**Validation status.** The three-worker and four-worker CPU paths have passed numerical tests. The CUDA library builds for SM80 and SM90 with CUDA 12.6. Physical NVLink transfers, GPU numerical accuracy, full-checkpoint generation, and performance still need hardware validation.
+**Validation status.** The three-worker and four-worker CPU paths have passed numerical tests. CUDA 12.6 builds the portable SM80/SM90 kernels and the Hopper SM90a kernel. Physical NVLink transfers, GPU numerical accuracy, full-checkpoint generation, and performance still need hardware validation.
+
+See the [roadmap](ROADMAP.md) for the H200 validation plan and proposed work on multi-token verification, KV rollback and speculative decoding under shared F load.
 
 ## Quick start on CPU
 
@@ -62,6 +64,22 @@ python -m nanopaf.preflight --devices 0 1 2 3 --prefill-moe triton
 
 The Python bindings use `ctypes` and check the ABI version and buffer sizes at startup. Zero-copy KV views depend on the private PyTorch API `torch._C._construct_storage_from_data_pointer`. The topology check maps visible CUDA ordinals to PCI addresses before reading the NVLink matrix from `nvidia-smi`.
 
+### Choose the F kernel
+
+With NVCC 12.1 or later, a fresh build targeting `90` or `80;90` includes a separate `sm_90a` kernel for H100/H200. Use `-DNANOPAF_HOPPER=ON` to enable it in an existing build directory or `OFF` for a WMMA-only build. Keep the ordinary CUDA architecture list for the rest of the library. F passes 96 tensor maps as [large kernel parameters](https://developer.nvidia.com/blog/cuda-12-1-supports-large-kernel-parameters/), which require an R530 or newer driver compatible with the installed CUDA toolkit.
+
+| `NANOPAF_F_KERNEL` | F worker behavior |
+| --- | --- |
+| `auto` (default) | Use Hopper on compute capability 9.0 when built, otherwise use WMMA. |
+| `wmma` | Force the existing BF16 WMMA implementation. |
+| `hopper` | Require the SM90a implementation. Fail preflight on incompatible hardware or a missing build. |
+
+Preflight prints the selected kernel. A failed Hopper launch propagates the error. Both backends use the same IPC packets, 5,384 KiB global workspace and request scheduler.
+
+For each Hopper CTA, warps 4–7 gather activations and one lane issues two TMA weight loads per K step. Warps 0–3 form a single WGMMA consumer group. The two shared-memory stages each hold 16 KiB of weights and up to 6 KiB of activations. The CTA uses 45 KiB including barriers and padding. Each stage becomes readable when both the activation gather and TMA transfers finish. The consumer releases it after WGMMA completes.
+
+The kernel computes `Yᵀ = W Xᵀ` with 64 output channels along the fixed M axis. The N axis covers 8, 16, 32 or 48 tokens. Routed groups retain a 16-row limit. The shared expert processes up to 48 rows per group, so 48 tokens require one shared group on Hopper and three on WMMA. The epilogue writes token-major results directly, including the original top-k slot order for routed outputs.
+
 ## Validate on GPU
 
 After installing the dependencies above, use the [validation script](scripts/validate.sh) on the target server. It builds for SM90 by default, checks dependencies, pairwise NVLink, available memory and optional checkpoint headers, then runs single-GPU and multi-GPU tests. A skipped required hardware test fails the stage.
@@ -73,6 +91,8 @@ bash scripts/validate.sh 4 "$MODEL"
 ```
 
 Omit the path to exercise communication and kernels without model files. Use `bash scripts/validate.sh 3` for three GPUs or `bash scripts/validate.sh cpu` for the CPU suite. Set `CUDA_ARCHS` to override the build target. Preflight reports lower bounds on memory usage. Real execution also needs memory for activations and the runtime.
+
+On SM90, the single-GPU loopback in automatic mode forces both implementations in separate processes and checks each against the same seeded PyTorch reference. This includes 17 + 31 and 48 + 48 merges, distinct layer weights, and partial tiles. Select `NANOPAF_F_KERNEL=wmma` to validate a deliberately WMMA-only build. The remaining tests use the selected backend.
 
 ### Run individual stages
 
@@ -251,6 +271,20 @@ To separate scheduling effects, compare the same workload with `--continuous --m
 
 Add `--nvtx` to mark benchmark runs, P attention and MoE, and A attention, submission and result waits for a CUDA profiler. Host ranges describe work submission. Inspect the GPU timeline for overlap. Use `python -m benchmarks.bench_inference --backend cpu --batch-size 8 --prompt-len 16 --max-tokens 4 --merge --continuous` to check the reporting pipeline without CUDA.
 
+### Compare F kernels on H100 or H200
+
+After GPU validation, keep all workload and scheduling options fixed and change only the F backend. The JSON report records the actual selection in `environment.f_kernel`. These measurements cover the full engine. Use GPU profiling to isolate the F kernel.
+
+```bash
+for kernel in wmma hopper; do
+  NANOPAF_F_KERNEL="$kernel" python -m benchmarks.bench_inference \
+    --model "$MODEL" --devices 0 1 2 3 --batch-size 96 --microbatch 48 \
+    --prompt-len 128 --max-tokens 16 --warmup 1 --repeat 3 --seed 42 \
+    --no-prefix-cache --merge --json ".benchmarks/f-$kernel.json"
+done
+python -m benchmarks.compare .benchmarks/f-wmma.json .benchmarks/f-hopper.json
+```
+
 ## Code guide
 
 | Files | What to look for |
@@ -263,8 +297,9 @@ Add `--nvtx` to mark benchmark runs, P attention and MoE, and A attention, submi
 | [grouped_moe.py](nanopaf/layers/grouped_moe.py), [request_scheduler.cuh](csrc/scheduler/request_scheduler.cuh) | GPU routing on P and opportunistic request merging on F |
 | [attention.py](nanopaf/layers/attention.py), [store_kvcache.py](nanopaf/layers/store_kvcache.py) | Paged attention and Triton KV writes |
 | [af.py](nanopaf/communication/af.py), [runtime.cu](csrc/runtime.cu) | Slot tickets, IPC buffers, submission, waits, and residuals |
-| [protocol.cuh](csrc/protocol.cuh), [persistent.cu](csrc/moe/persistent.cu) | Packet layout, cooperative grid, generation counters, and shutdown |
+| [protocol.cuh](csrc/protocol.cuh), [persistent.cu](csrc/moe/persistent.cu), [service.cuh](csrc/moe/service.cuh) | Packet layout, F kernel selection, cooperative grid and shutdown |
 | [tile_scheduler.cuh](csrc/scheduler/tile_scheduler.cuh), [tiles.cuh](csrc/moe/tiles.cuh) | Expert grouping, tile readiness, BF16 WMMA, and output reduction |
+| [hopper/](csrc/moe/hopper/) | Tensor maps, TMA pipeline, warp specialization, transposed BF16 WGMMA and epilogue |
 
 ## Current limits
 
@@ -272,4 +307,4 @@ Add `--nvtx` to mark benchmark runs, P attention and MoE, and A attention, submi
 - Online admission uses a single controller. The engine does not provide a concurrent HTTP server or thread-safe access from multiple callers.
 - Each A can have two microbatches in flight, each with at most 128 rows. F schedules them on the GPU without per-layer host commands. Merge frequency depends on arrival timing. Starting decode earlier can produce smaller batches.
 - The Torch prefill path reads routing counts on the host once per layer. The parent exchanges control messages with each A once per decode step. Measure that overhead on the target host.
-- The WMMA kernel has yet to be tuned. Grid synchronization can be expensive for small batches. Measure latency, throughput, and bandwidth on the target hardware.
+- The Hopper and WMMA kernels need measurements on the target GPU. Larger shared groups reduce repeated weight loads but expose fewer parallel down tiles. Check latency and throughput across batch sizes and routing distributions.

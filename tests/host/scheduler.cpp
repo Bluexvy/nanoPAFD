@@ -4,6 +4,7 @@
 #include "../../csrc/scheduler/request_scheduler.cuh"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 using namespace paf;
 using namespace paf::moe;
@@ -38,7 +39,7 @@ U32* post(U32 p, U32 s, U32 n, U32 layer = 7, Op op = Op::moe) {
     return ids;
 }
 
-void verify_plan() {
+void verify_plan(U32 shared_bm) {
     U32 total = 0;
     for (U32 i = 0; i < r.size; ++i) {
         const Part& part = r.parts[i];
@@ -52,11 +53,15 @@ void verify_plan() {
         }
     }
     assert(total == r.rows && r.groups <= max_blocks && meta.start[experts] == total * topk);
+    assert(r.shared_groups == (total + shared_bm - 1) / shared_bm);
     bool seen[cap * topk]{}, shared[cap]{};
     U32 g1 = 0;
     for (U32 i = 0; i < r.groups; ++i) {
         auto& g = meta.group[i];
-        assert(g.rows && g.rows <= bm);
+        assert((g.expert == experts) == (i < r.shared_groups));
+        assert(g.rows && g.rows <= (g.expert == experts ? shared_bm : bm));
+        assert(g.width == (g.expert == experts ? shared_width : routed_width));
+        if (g.expert == experts) assert(g.base == i * shared_bm);
         g1 += g.width / bn1;
         for (U32 j = 0; j < g.rows; ++j) {
             U32 t = source_row(meta, g, j);
@@ -79,13 +84,15 @@ void verify_plan() {
     for (U32 q = 0; q < total * topk; ++q) assert(seen[q]);
 }
 
-bool poll_once() { return poll(meta, args, [](U64* flag) { return *flag; }); }
+bool poll_once(U32 shared_bm = bm) {
+    return poll(meta, args, [](U64* flag) { return *flag; }, shared_bm);
+}
 
-void take(U32 p, U32 s, U32 size = 1, bool failed = false) {
-    assert(poll_once() && r.parts[0].peer == p && r.parts[0].slot == s);
+void take(U32 p, U32 s, U32 size = 1, bool failed = false, U32 shared_bm = bm) {
+    assert(poll_once(shared_bm) && r.parts[0].peer == p && r.parts[0].slot == s);
     assert(r.size == size && r.failed == failed);
     if (size == 2) assert(r.parts[1].peer == 1 - p);
-    if (!failed && r.op == Op::moe) verify_plan();
+    if (!failed && r.op == Op::moe) verify_plan(shared_bm);
     if (!failed && r.op != Op::moe) {
         control_reply(r, args);
         const auto* echo = reinterpret_cast<const U64*>(outputs[p] + out_off(s));
@@ -123,15 +130,31 @@ int main() {
         assert(stats[0] == 4 && stats[1] == 2 && stats[2] == 130 && stats[3] == 2);
     }
 
-    reset();
-    for (U32 n = 1; n < cap; ++n) {
-        const U32 s = (n - 1) % 2;
-        post(0, s, n);
-        post(1, s, cap - n);
-        take(s, s, 2);
-        assert(r.rows == cap);
+    // The shared group can straddle the packet boundary at any row. Exercise
+    // every split at capacity, then every possible merged tail with hot routes.
+    for (U32 shared_bm : {bm, hopper_shared_bm}) {
+        reset();
+        for (U32 n = 1; n < cap; ++n) {
+            const U32 s = (n - 1) % 2;
+            post(0, s, n);
+            post(1, s, cap - n);
+            take(s, s, 2, false, shared_bm);
+            assert(r.rows == cap);
+        }
+        assert(!poll_once(shared_bm));
+        reset();
+        for (U32 n = 2; n <= cap; ++n) {
+            const U32 s = n % 2;
+            U32* left = post(0, s, n - 1);
+            U32* right = post(1, s, 1);
+            for (U32 q = 0; q < (n - 1) * topk; ++q) left[q] = q % topk;
+            for (U32 q = 0; q < topk; ++q) right[q] = q;
+            take(s, s, 2, false, shared_bm);
+            assert(r.rows == n);
+            assert(r.groups == r.shared_groups + topk * ((n + bm - 1) / bm));
+        }
+        assert(!poll_once(shared_bm));
     }
-    assert(!poll_once());
 
     reset();
     post(0, 0, 21, 8);

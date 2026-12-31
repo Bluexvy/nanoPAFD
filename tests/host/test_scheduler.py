@@ -1,4 +1,4 @@
-"""Build the CUDA-independent scheduler regression without a GPU toolkit."""
+"""Build the scheduler and layout regressions without a GPU toolkit."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -6,12 +6,13 @@ import subprocess
 import pytest
 
 
-def test_scheduler(tmp_path):
+@pytest.mark.parametrize("name", ["scheduler", "hopper_layout"])
+def test_scheduler(tmp_path, name):
     cxx = shutil.which("c++")
     if not cxx:
         pytest.skip("C++17 compiler not installed")
-    source = Path(__file__).with_name("scheduler.cpp")
-    exe = tmp_path / "scheduler"
+    source = Path(__file__).with_name(f"{name}.cpp")
+    exe = tmp_path / name
     subprocess.run([cxx, "-std=c++17", "-O2", str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=15)
 

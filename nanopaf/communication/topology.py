@@ -84,8 +84,8 @@ def _check_pairs(devices, lib):
             raise RuntimeError(f"{pair} requires {requirement}: {exc}") from exc
 
 
-def check_nvlink(devices: tuple[int, ...] = (0, 1, 2, 3)) -> None:
-    """Visible CUDA ordinals in P/A0/A1/F or P/A0/F order."""
+def check_nvlink(devices: tuple[int, ...] = (0, 1, 2, 3)) -> str:
+    """Validate P/A0/[A1]/F ordinals and return the F kernel name."""
     count = torch.cuda.device_count()
     if (len(devices) not in (3, 4) or len(set(devices)) != len(devices)
             or any(d < 0 or d >= count for d in devices)):
@@ -95,5 +95,6 @@ def check_nvlink(devices: tuple[int, ...] = (0, 1, 2, 3)) -> None:
         if major < 8:
             raise RuntimeError(f"cuda:{device} is SM{major}{minor}, nanoPAF requires SM80 or newer")
 
-    from .native import library
+    from .native import f_kernel, library
     _check_pairs(devices, library())
+    return f_kernel(torch.cuda.get_device_capability(devices[-1]))

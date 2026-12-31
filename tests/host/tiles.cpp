@@ -13,7 +13,7 @@ using namespace paf::moe;
 alignas(128) unsigned char packet[in_stride];
 Metadata m{};
 
-void prepare(U32 rows, bool hot) {
+void prepare(U32 rows, bool hot, U32 shared_bm = bm) {
     m.req.rows = rows;
     m.req.size = 1;
     m.req.parts[0] = {packet, nullptr, 0, 0, rows};
@@ -23,11 +23,43 @@ void prepare(U32 rows, bool hot) {
         ids[q] = hot ? q % topk : q < experts ? q : (q - experts) % 28;
     assert(count_routes(m, m.req.parts[0]));
     for (auto& word : m.req.ready_groups) word = ~0u;  // previous batch
-    plan(m);
+    plan(m, shared_bm);
     for (auto word : m.req.ready_groups) assert(!word);
     assert(m.req.next_g1 == 0 && m.req.pending_groups == m.req.groups);
-    assert(m.req.total_g1 == m.req.shared_groups * n1s + (m.req.groups - m.req.shared_groups) * n1r);
-    if (!hot && rows == cap) assert(m.req.groups == max_blocks);
+    const U32 shared = (rows + shared_bm - 1) / shared_bm;
+    U32 routed = 0;
+    for (U32 count : m.count) routed += (count + bm - 1) / bm;
+    assert(m.req.shared_groups == shared && m.req.groups == shared + routed);
+    assert(m.req.total_g1 == shared * n1s + routed * n1r);
+    if (!hot && rows == cap) assert(m.req.groups == max_blocks - cap / bm + shared);
+}
+
+void all_sizes() {
+    for (U32 rows = 1; rows <= cap; ++rows) {
+        for (bool hot : {false, true}) {
+            for (U32 shared_bm : {bm, hopper_shared_bm}) {
+                prepare(rows, hot, shared_bm);
+                U32 g1[max_blocks]{}, g2[max_blocks]{};
+                for (;;) {
+                    const Tile t = try_claim(m, 0);
+                    if (t.phase == Phase::idle) break;
+                    const U32 g = t.group;
+                    assert(g < m.req.groups);
+                    if (t.phase == Phase::gate_up) {
+                        assert(t.column == g1[g]);
+                        ++g1[g];
+                        publish(m, g);
+                    } else {
+                        assert(t.phase == Phase::down && t.column == g2[g]);
+                        ++g2[g];
+                        assert(g1[g] == (g < m.req.shared_groups ? n1s : n1r));
+                    }
+                }
+                assert(!m.req.pending_groups && m.req.next_g1 == m.req.total_g1);
+                for (U32 g = 0; g < m.req.groups; ++g) assert(g2[g] == n2);
+            }
+        }
+    }
 }
 
 void all_ready() {
@@ -52,8 +84,8 @@ void all_ready() {
 
 // One claim per CTA per round. Hold back one G1 publisher until its peers
 // have exhausted all other work, without depending on host thread timing.
-void delayed_publish(U32 rows, U32 late) {
-    prepare(rows, false);
+void delayed_publish(U32 rows, U32 late, U32 shared_bm = bm) {
+    prepare(rows, false, shared_bm);
     constexpr U32 workers = 264;
     U32 held = workers;
     U32 seen[max_blocks]{};
@@ -143,16 +175,20 @@ void stress(U32 workers, U32 round) {
 }
 
 int main() {
+    all_sizes();
     all_ready();
     delayed_publish(1, 0);  // shared
     delayed_publish(1, 4);  // routed
     for (U32 late : {31, 32, 63, 64, 95}) delayed_publish(cap, late);
+    delayed_publish(48, 0, hopper_shared_bm);
+    delayed_publish(49, 1, hopper_shared_bm);  // single-row shared tail
+    delayed_publish(cap, 90, hopper_shared_bm);  // last routed block
     for (U32 workers : {1, 2, 4, 8, 16, 32}) {
         for (U32 round = 0; round < 16; ++round) {
             U32 rows[] = {1, 48, 128, 128};
-            prepare(rows[round % 4], round % 4 == 3);
+            prepare(rows[round % 4], round % 4 == 3, round % 8 < 4 ? bm : hopper_shared_bm);
             stress(workers, round);
         }
     }
-    std::puts("PASS 96 ready groups, 7 delayed publishers, 96 threaded tile schedules");
+    std::puts("PASS 512 row plans, 96 ready groups, 10 delayed publishers, 96 threaded tile schedules");
 }
