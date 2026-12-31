@@ -94,8 +94,9 @@ def main(argv=None):
         print(f"[OK] torch {torch.__version__}, CUDA {torch.version.cuda}, "
               f"attention={args.attention}, prefill_moe={args.prefill_moe}")
         stage = "native ABI and topology"
-        check_nvlink(tuple(args.devices))
+        kernel = check_nvlink(tuple(args.devices))
         print("[OK] Native ABI, SM80+, pairwise NVLink/P2P and A-F peer atomics")
+        print(f"[OK] F cuda:{args.devices[-1]} kernel={kernel}")
         stage = "checkpoint"
         config = ModelConfig()
         if args.model is not None:

@@ -135,6 +135,8 @@ def _environment(runtime):
             versions["nanopaf"] = source.group(1)
     result = {"versions": versions, "platform": platform.platform()}
     if runtime.backend == "nvlink":
+        from nanopaf.communication.native import f_kernel
+        result["f_kernel"] = f_kernel(torch.cuda.get_device_capability(runtime.devices[-1]))
         result["cuda_visible_devices"] = os.getenv("CUDA_VISIBLE_DEVICES")
         result["gpu_names"] = [torch.cuda.get_device_name(d) for d in runtime.devices]
     return result

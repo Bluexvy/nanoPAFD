@@ -45,10 +45,10 @@ def test_raw_storage_is_a_view():
     assert owner.view(-1)[17] == 5
 
 
-def test_native_layout_if_built():
+def test_native_layout_if_built(monkeypatch):
     import os
     from pathlib import Path
-    from nanopaf.communication.native import library
+    from nanopaf.communication.native import f_kernel, library
 
     if not (Path(__file__).parents[1] / "build/libnanopaf.so").exists() and not os.getenv("NANOPAF_LIBRARY"):
         pytest.skip("optional shared library is not built")
@@ -60,6 +60,24 @@ def test_native_layout_if_built():
     # A malformed second client must fail before launching any CUDA work.
     with pytest.raises(RuntimeError, match="paf_launch"):
         lib.paf_launch(1, 2, 3, 4, None, 5, None, 0, None)
+    # Run the native dispatcher without allocating a context. SM90a code
+    # must never run on Ampere or future non-Hopper architectures.
+    monkeypatch.delenv("NANOPAF_F_KERNEL", raising=False)
+    assert f_kernel((8, 0)) == f_kernel((10, 0)) == "wmma"
+    auto = f_kernel((9, 0))
+    monkeypatch.setenv("NANOPAF_F_KERNEL", "wmma")
+    assert f_kernel((9, 0)) == "wmma"
+    monkeypatch.setenv("NANOPAF_F_KERNEL", "hopper")
+    with pytest.raises(RuntimeError, match="SM90"):
+        f_kernel((8, 0))
+    if auto == "hopper":
+        assert f_kernel((9, 0)) == "hopper"
+    else:
+        with pytest.raises(RuntimeError, match="NANOPAF_HOPPER"):
+            f_kernel((9, 0))
+    monkeypatch.setenv("NANOPAF_F_KERNEL", "invalid")
+    with pytest.raises(ValueError, match="NANOPAF_F_KERNEL"):
+        f_kernel((9, 0))
 
 
 def _local_attention(layer, q, k, v):
